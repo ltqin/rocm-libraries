@@ -1281,20 +1281,20 @@ struct FmhaFwdSplitKVKernel
         // none of its code in the instruction cache: every 128 B line it reaches is a miss in
         // turn. Fetch the kernel's code ahead, 4 KiB a request. The requests follow the first
         // loads of the prologue: the write of the MODE register ahead of them delays what comes
-        // after it. The offsets are filled in after the compile
-        // (script/patch_prefetch_offset.py), which also cuts the requests at the kernel's end.
-        if constexpr(kClusterCombine)
+        // after it. script/patch_prefetch_offset.py --normalize cuts the requests at the
+        // kernel's end.
+        if constexpr(kClusterCombine && CK_TILE_HAS_INST_PREFETCH_AHEAD)
         {
             enable_scalar_prefetch();
-            INST_PREFETCH(FMHA_SPLITKV_ENTRY, 32, CK_PREFETCH_DIR_FORWARD, 0);
-            INST_PREFETCH(FMHA_SPLITKV_ENTRY, 32, CK_PREFETCH_DIR_FORWARD, 32);
-            INST_PREFETCH(FMHA_SPLITKV_ENTRY, 32, CK_PREFETCH_DIR_FORWARD, 64);
-            INST_PREFETCH(FMHA_SPLITKV_ENTRY, 32, CK_PREFETCH_DIR_FORWARD, 96);
-            INST_PREFETCH(FMHA_SPLITKV_ENTRY, 32, CK_PREFETCH_DIR_FORWARD, 128);
-            INST_PREFETCH(FMHA_SPLITKV_ENTRY, 32, CK_PREFETCH_DIR_FORWARD, 160);
-            INST_PREFETCH(FMHA_SPLITKV_ENTRY, 32, CK_PREFETCH_DIR_FORWARD, 192);
-            INST_PREFETCH(FMHA_SPLITKV_ENTRY, 32, CK_PREFETCH_DIR_FORWARD, 224);
-            INST_PREFETCH_TARGET(FMHA_SPLITKV_ENTRY);
+            INST_PREFETCH_AHEAD(0, 32);
+            INST_PREFETCH_AHEAD(32, 32);
+            INST_PREFETCH_AHEAD(64, 32);
+            INST_PREFETCH_AHEAD(96, 32);
+            INST_PREFETCH_AHEAD(128, 32);
+            INST_PREFETCH_AHEAD(160, 32);
+            INST_PREFETCH_AHEAD(192, 32);
+            INST_PREFETCH_AHEAD(224, 32);
+            INST_PREFETCH_AHEAD_TARGET();
         }
 
         if constexpr(kPreloaded)
