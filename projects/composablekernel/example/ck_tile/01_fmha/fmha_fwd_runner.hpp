@@ -340,6 +340,16 @@ struct fmha_fwd_dynq_options
 };
 
 // The host image of the kernel's per-row Q quantization: scale = amax * (1 / 448) and
+// CK_GRAPH_COLD=2: the launch pattern of flush_cache without the invalidation (control).
+namespace ck_tile {
+static __global__ void nop_kernel()
+{
+    asm __volatile__("s_nop 0 \n\t s_nop 0 \n\t s_nop 0 \n\t s_nop 0 \n\t s_nop 0 \n\t s_nop 0 \n\t"
+                     "s_nop 0 \n\t s_nop 0 \n\t s_nop 0 \n\t s_nop 0 \n\t s_nop 0 \n\t s_nop 0 \n\t"
+                     "s_nop 0 \n\t s_nop 0 \n\t s_nop 0 \n\t s_nop 0 \n\t s_nop 0 \n\t" :: :);
+}
+} // namespace ck_tile
+
 // q = x * (1 / max(scale, 1e-20)) rounded to fp8, through the kernel's flush of f32 denormals.
 // The kernel's reciprocal is v_rcp_f32, within 1 ulp of the division here. The fp8 conversion
 // saturates where x * inv rounds past 448; the kernel's does not clamp.
@@ -2822,6 +2832,57 @@ fwd_result fmha_fwd_run(mode_enum mode,
                 (static_cast<double>(replays) * splitkv.graph_calls);
             std::cout << std::fixed << ", graph:" << std::setprecision(2) << us << " us"
                       << std::flush;
+
+            // CK_GRAPH_COLD=1: the same calls, each behind an invalidation of the instruction
+            // cache of every CU; the invalidation alone is timed and subtracted.
+            if(const char* cold = std::getenv("CK_GRAPH_COLD"); cold && std::atoi(cold) > 0)
+            {
+                hipDeviceProp_t props;
+                HIP_CHECK_ERROR(hipGetDeviceProperties(&props, 0));
+                const int flush_blocks = props.multiProcessorCount * 60;
+                auto capture           = [&](bool with_fwd) {
+                    HIP_CHECK_ERROR(
+                        hipStreamBeginCapture(graph_stream, hipStreamCaptureModeGlobal));
+                    for(int i = 0; i < splitkv.graph_calls; ++i)
+                    {
+                        if(std::atoi(cold) == 1)
+                            ck_tile::flush_cache<<<dim3(flush_blocks), dim3(64), 0, graph_stream>>>();
+                        else
+                            ck_tile::nop_kernel<<<dim3(flush_blocks), dim3(64), 0, graph_stream>>>();
+                        if(with_fwd)
+                            run_fwd(ck_tile::stream_config{graph_stream, false, 0});
+                    }
+                    hipGraph_t g        = nullptr;
+                    hipGraphExec_t exec = nullptr;
+                    HIP_CHECK_ERROR(hipStreamEndCapture(graph_stream, &g));
+                    HIP_CHECK_ERROR(hipGraphInstantiate(&exec, g, nullptr, nullptr, 0));
+                    HIP_CHECK_ERROR(hipGraphDestroy(g));
+                    return exec;
+                };
+                auto time_us = [&](hipGraphExec_t exec) {
+                    for(int i = 0; i < 3; ++i)
+                        HIP_CHECK_ERROR(hipGraphLaunch(exec, graph_stream));
+                    HIP_CHECK_ERROR(hipStreamSynchronize(graph_stream));
+                    const auto c0 = std::chrono::steady_clock::now();
+                    for(int i = 0; i < replays; ++i)
+                        HIP_CHECK_ERROR(hipGraphLaunch(exec, graph_stream));
+                    HIP_CHECK_ERROR(hipStreamSynchronize(graph_stream));
+                    return std::chrono::duration<double, std::micro>(
+                               std::chrono::steady_clock::now() - c0)
+                               .count() /
+                           (static_cast<double>(replays) * splitkv.graph_calls);
+                };
+                hipGraphExec_t flush_exec = capture(false);
+                hipGraphExec_t cold_exec  = capture(true);
+                // flush, cold, flush: the two flush timings bound the drift
+                const double f0 = time_us(flush_exec);
+                const double c  = time_us(cold_exec);
+                const double f1 = time_us(flush_exec);
+                std::cout << ", graph_cold:" << c - 0.5 * (f0 + f1) << " us (flush " << f0 << " "
+                          << f1 << ")" << std::flush;
+                HIP_CHECK_ERROR(hipGraphExecDestroy(flush_exec));
+                HIP_CHECK_ERROR(hipGraphExecDestroy(cold_exec));
+            }
         }
     }
 
