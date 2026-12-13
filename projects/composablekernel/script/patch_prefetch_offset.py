@@ -72,7 +72,8 @@ from typing import NamedTuple
 
 CACHELINE_SIZE = 128  # bytes per instruction cache line
 KLENGTH_SHIFT = 6
-KLENGTH_MASK = 0x7F << KLENGTH_SHIFT   # klength occupies bits [12:6] of dw0
+KLENGTH_MAX = 0x1F                     # lines - 1; the encoding has 5 bits
+KLENGTH_MASK = KLENGTH_MAX << KLENGTH_SHIFT  # klength occupies bits [10:6] of dw0
 KOFFSET_MASK = 0x00FFFFFF               # 24-bit signed PC-relative offset in dw1[23:0]
 S_NOP_ENCODING = 0xBF800000             # s_nop 0 — SOPP opcode 0, simm16=0
 S_PREFETCH_INST_PC_REL_DW0 = 0xF404A000 # s_prefetch_inst_pc_rel <koffset>, null, 0 (gfx12)
@@ -856,7 +857,7 @@ def _patch_one_prefetch(fat_data: bytearray, instr_pos: int, instr_va: int,
 
     If *new_klength* is NOP_KLENGTH_SENTINEL, replaces the 8-byte instruction
     with 2× s_nop 0.  Otherwise patches koffset (dw1[23:0]) and klength
-    (dw0[12:6]) in place.
+    (dw0[10:6]) in place.
     """
     import struct as _struct
 
@@ -866,7 +867,7 @@ def _patch_one_prefetch(fat_data: bytearray, instr_pos: int, instr_va: int,
     print(f"[patch-obj] VA 0x{instr_va:x}: BEFORE  "
           f"dw0=0x{old_dw0:08x} dw1=0x{old_dw1:08x}  "
           f"raw={raw_before.hex()}  "
-          f"klength_bits12_6={(old_dw0 >> KLENGTH_SHIFT) & 0x7F}")
+          f"klength_bits10_6={(old_dw0 >> KLENGTH_SHIFT) & KLENGTH_MAX}")
 
     if new_klength == NOP_KLENGTH_SENTINEL:
         _struct.pack_into('<I', fat_data, instr_pos, S_NOP_ENCODING)
@@ -879,7 +880,10 @@ def _patch_one_prefetch(fat_data: bytearray, instr_pos: int, instr_va: int,
               f"2× s_nop 0 (OOB)")
     else:
         first_dword = _struct.unpack_from('<I', fat_data, instr_pos)[0]
-        first_dword = (first_dword & ~KLENGTH_MASK) | ((new_klength & 0x7F) << KLENGTH_SHIFT)
+        if not 0 <= new_klength <= KLENGTH_MAX:
+            raise ValueError(f"klength {new_klength} at VA 0x{instr_va:x}: a request holds at most "
+                             f"{KLENGTH_MAX + 1} lines")
+        first_dword = (first_dword & ~KLENGTH_MASK) | (new_klength << KLENGTH_SHIFT)
         _struct.pack_into('<I', fat_data, instr_pos, first_dword)
         second_dword = _struct.unpack_from('<I', fat_data, instr_pos + 4)[0]
         second_dword = (second_dword & ~KOFFSET_MASK) | (new_koffset & KOFFSET_MASK)
@@ -890,7 +894,7 @@ def _patch_one_prefetch(fat_data: bytearray, instr_pos: int, instr_va: int,
         print(f"[patch-obj] VA 0x{instr_va:x}: AFTER   "
               f"dw0=0x{new_dw0:08x} dw1=0x{new_dw1:08x}  "
               f"raw={raw_after.hex()}  "
-              f"klength_bits12_6={(new_dw0 >> KLENGTH_SHIFT) & 0x7F}")
+              f"klength_bits10_6={(new_dw0 >> KLENGTH_SHIFT) & KLENGTH_MAX}")
         print(f"[patch-obj] VA 0x{instr_va:x}: prefetch[{idx}] → "
               f"koffset={hex(new_koffset)} klength={new_klength}")
 
@@ -1042,6 +1046,7 @@ def _iter_gpu_elfs(data: bytes | bytearray):
     """Yield (absolute offset, size) of every GPU ELF of every offload bundle in *data*.
 
     An object file holds one bundle, a linked executable one per translation unit.
+    A GPU entry that is no ELF (compressed, bitcode) cannot be checked: ValueError.
     """
     import struct as _s
     MAGIC = b'__CLANG_OFFLOAD_BUNDLE__'
@@ -1056,7 +1061,9 @@ def _iter_gpu_elfs(data: bytes | bytearray):
             triple = bytes(data[cur:cur + triple_sz]).decode('utf-8', errors='replace')
             cur += triple_sz
             is_gpu = 'amdgcn' in triple or (triple.startswith('hip') and 'host' not in triple)
-            if is_gpu and sz and data[magic_idx + off:magic_idx + off + 4] == b'\x7fELF':
+            if is_gpu and sz:
+                if data[magic_idx + off:magic_idx + off + 4] != b'\x7fELF':
+                    raise ValueError(f"GPU entry {triple!r} is not an ELF")
                 yield (magic_idx + off, sz)
         magic_idx = data.find(MAGIC, magic_idx + len(MAGIC))
 
@@ -1080,11 +1087,16 @@ def _elf64_functions(data: bytes | bytearray, base: int) -> list[tuple[int, int]
     return sorted(funcs)
 
 
+def _is_request(dw0: int, dw1: int) -> bool:
+    return (dw0 & ~KLENGTH_MASK) == S_PREFETCH_INST_PC_REL_DW0 and dw1 >> 24 == 0xF8
+
+
 def normalize_requests(path: Path, dry_run: bool) -> tuple[int, int, int]:
     """Align every s_prefetch_inst_pc_rel of *path* to cache lines and cut it at the end of
     its function; a request left with no line becomes 2x s_nop.
 
-    Returns (requests seen, requests rewritten, requests turned into s_nop).
+    A request the function symbols do not cover has no known bound: ValueError, nothing
+    written. Returns (requests seen, requests rewritten, requests turned into s_nop).
     """
     import struct as _s
     data = bytearray(path.read_bytes())
@@ -1092,8 +1104,9 @@ def normalize_requests(path: Path, dry_run: bool) -> tuple[int, int, int]:
     for elf, _sz in _iter_gpu_elfs(data):
         text_info = _find_elf_text_section(data, elf)
         if text_info is None:
-            continue
+            raise ValueError(f"GPU ELF at 0x{elf:x} has no .text")
         text_foff, text_sz, text_va = text_info
+        bounded: set[int] = set()  # .text offsets of the requests inside a function
         for func_va, func_size in _elf64_functions(data, elf):
             if not text_va <= func_va < text_va + text_sz:
                 continue
@@ -1101,8 +1114,11 @@ def normalize_requests(path: Path, dry_run: bool) -> tuple[int, int, int]:
             pos0 = elf + text_foff + (func_va - text_va)
             for off in range(0, func_size - 7, 4):
                 dw0, dw1 = _s.unpack_from('<II', data, pos0 + off)
-                if (dw0 & ~KLENGTH_MASK) != S_PREFETCH_INST_PC_REL_DW0 or dw1 >> 24 != 0xF8:
+                if not _is_request(dw0, dw1):
                     continue
+                if func_va - text_va + off in bounded:  # aliased symbols
+                    continue
+                bounded.add(func_va - text_va + off)
                 seen += 1
                 pc_next = func_va + off + 8
                 koffset = dw1 & KOFFSET_MASK
@@ -1122,19 +1138,34 @@ def normalize_requests(path: Path, dry_run: bool) -> tuple[int, int, int]:
                 if new != (dw0, dw1):
                     rewritten += 1
                     _s.pack_into('<II', data, pos0 + off, *new)
+        for off in range(0, text_sz - 7, 4):
+            if off not in bounded and _is_request(*_s.unpack_from('<II', data, elf + text_foff + off)):
+                raise ValueError(f"request at VA 0x{text_va + off:x} of the GPU ELF at 0x{elf:x} "
+                                 f"is inside no function symbol with a size")
     if rewritten and not dry_run:
-        # Keep the mtime: the build system must not see the file as changed.
+        # Replace the file in one step, so a write that fails leaves the old one. Keep the
+        # mtime: the build system must not see the file as changed.
         import os as _os
         st = _os.stat(path)
-        path.write_bytes(bytes(data))
-        _os.utime(path, (st.st_atime, st.st_mtime))
+        tmp = path.with_name(path.name + ".prefetch_tmp")
+        try:
+            with open(tmp, "wb") as f:
+                f.write(data)
+                f.flush()
+                _os.fsync(f.fileno())
+            _os.chmod(tmp, st.st_mode & 0o7777)
+            _os.utime(tmp, (st.st_atime, st.st_mtime))
+            _os.replace(tmp, path)
+        finally:
+            if tmp.exists():
+                tmp.unlink()
     return (seen, rewritten, nopped)
 
 
 def _normalize_job(job: tuple[Path, bool]) -> tuple[Path, tuple[int, int, int] | str]:
     try:
         return (job[0], normalize_requests(*job))
-    except Exception as e:  # a file that is no fat object, a truncated ELF
+    except Exception as e:  # a truncated ELF, a request without a bound
         return (job[0], f"{type(e).__name__}: {e}")
 
 
@@ -1158,7 +1189,7 @@ def normalize_main(files: list[Path], jobs: int, dry_run: bool) -> None:
     print(f"[summary] {len(files)} file(s): {total[0]} request(s), {total[1]} rewritten, "
           f"{total[2]} turned into s_nop" + (" (dry run)" if dry_run else ""))
     if failed:
-        sys.exit(f"[error] {failed} file(s) could not be read.")
+        sys.exit(f"[error] {failed} file(s) could not be normalized.")
 
 
 # ---------------------------------------------------------------------------
@@ -1327,7 +1358,7 @@ def main() -> None:
         return
 
     # Auto-detect llvm-objdump if not provided.
-    if args.objdump_path is None:
+    if args.objdump_path is None and not args.normalize:
         _candidates = [
             shutil.which("llvm-objdump"),
             "/opt/rocm/llvm/bin/llvm-objdump",
@@ -1336,7 +1367,7 @@ def main() -> None:
             if _c and Path(_c).is_file():
                 args.objdump_path = _c
                 break
-        if args.objdump_path is None:
+        if args.objdump_path is None and not args.normalize:
             sys.exit(
                 "Cannot find llvm-objdump. Pass --objdump-path explicitly or "
                 "ensure llvm-objdump is on PATH or installed at /opt/rocm/llvm/bin/."

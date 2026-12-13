@@ -339,17 +339,18 @@ struct fmha_fwd_dynq_options
     bool diff_pt = false;
 };
 
-// The host image of the kernel's per-row Q quantization: scale = amax * (1 / 448) and
 // CK_GRAPH_COLD=2: the launch pattern of flush_cache without the invalidation (control).
 namespace ck_tile {
 static __global__ void nop_kernel()
 {
     asm __volatile__("s_nop 0 \n\t s_nop 0 \n\t s_nop 0 \n\t s_nop 0 \n\t s_nop 0 \n\t s_nop 0 \n\t"
                      "s_nop 0 \n\t s_nop 0 \n\t s_nop 0 \n\t s_nop 0 \n\t s_nop 0 \n\t s_nop 0 \n\t"
-                     "s_nop 0 \n\t s_nop 0 \n\t s_nop 0 \n\t s_nop 0 \n\t s_nop 0 \n\t" :: :);
+                     "s_nop 0 \n\t s_nop 0 \n\t s_nop 0 \n\t s_nop 0 \n\t s_nop 0 \n\t" ::
+                         :);
 }
 } // namespace ck_tile
 
+// The host image of the kernel's per-row Q quantization: scale = amax * (1 / 448) and
 // q = x * (1 / max(scale, 1e-20)) rounded to fp8, through the kernel's flush of f32 denormals.
 // The kernel's reciprocal is v_rcp_f32, within 1 ulp of the division here. The fp8 conversion
 // saturates where x * inv rounds past 448; the kernel's does not clamp.
@@ -2848,9 +2849,11 @@ fwd_result fmha_fwd_run(mode_enum mode,
                     for(int i = 0; i < splitkv.graph_calls; ++i)
                     {
                         if(std::atoi(cold) == 1)
-                            ck_tile::flush_cache<<<dim3(flush_blocks), dim3(64), 0, graph_stream>>>();
+                            ck_tile::
+                                flush_cache<<<dim3(flush_blocks), dim3(64), 0, graph_stream>>>();
                         else
-                            ck_tile::nop_kernel<<<dim3(flush_blocks), dim3(64), 0, graph_stream>>>();
+                            ck_tile::
+                                nop_kernel<<<dim3(flush_blocks), dim3(64), 0, graph_stream>>>();
                         if(with_fwd)
                             run_fwd(ck_tile::stream_config{graph_stream, false, 0});
                     }
@@ -2880,8 +2883,9 @@ fwd_result fmha_fwd_run(mode_enum mode,
                 const double f0 = time_us(flush_exec);
                 const double c  = time_us(cold_exec);
                 const double f1 = time_us(flush_exec);
-                std::cout << ", graph_cold:" << c - 0.5 * (f0 + f1) << " us (flush " << f0 << " "
-                          << f1 << ")" << std::flush;
+                std::cout << (std::atoi(cold) == 1 ? ", graph_cold:" : ", graph_ctl:")
+                          << c - 0.5 * (f0 + f1) << " us (flush " << f0 << " " << f1 << ")"
+                          << std::flush;
                 HIP_CHECK_ERROR(hipGraphExecDestroy(flush_exec));
                 HIP_CHECK_ERROR(hipGraphExecDestroy(cold_exec));
             }

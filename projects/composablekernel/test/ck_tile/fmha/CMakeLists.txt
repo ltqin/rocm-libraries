@@ -28,6 +28,9 @@ if(SUPPORTED_GPU_TARGETS MATCHES "gfx1100|gfx11-generic" AND
         LABELS "${COMMON_LABELS};${TEST_NAME};CK_TILE_FMHA_TESTS")
     target_link_libraries(${FMHA_FWD_SPLITKV_GFX1100_TEST}
         PRIVATE ${FMHA_FWD_INSTANCES})
+    if(TARGET ${FMHA_FWD_INSTANCES}_prefetch_patch)
+        add_dependencies(${FMHA_FWD_SPLITKV_GFX1100_TEST} ${FMHA_FWD_INSTANCES}_prefetch_patch)
+    endif()
 endif()
 
 # Keep the full test matrix in sync with example/ck_tile/01_fmha/CMakeLists.txt.
@@ -381,6 +384,9 @@ if(SUPPORTED_GPU_TARGETS MATCHES "gfx125")
             set(target test_ck_tile_fmha_qr_tdm_sched_fwd_${dtype})
             add_qr_tdm_sched_gtest(${target} test_qr_tdm_sched_fwd.cpp)
             target_link_libraries(${target} PRIVATE ${FMHA_FWD_INSTANCES})
+            if(TARGET ${FMHA_FWD_INSTANCES}_prefetch_patch)
+                add_dependencies(${target} ${FMHA_FWD_INSTANCES}_prefetch_patch)
+            endif()
             if(dtype STREQUAL "fp16")
                 target_compile_definitions(${target} PRIVATE DataTypeConfig=FmhaFwdFp16)
             else()
