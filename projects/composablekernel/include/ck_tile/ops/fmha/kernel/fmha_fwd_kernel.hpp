@@ -276,8 +276,11 @@ struct FmhaFwdKernel
 
     static constexpr bool kUseAsyncCopy = FmhaPipeline::Policy::AsyncCopy;
     static constexpr bool kUseTrLoad    = detail::is_using_trload_v<FmhaPipeline>;
+    // qr_tdm_v4 takes every kernel path of qr_tdm_sched.
+    static constexpr bool kIsTdmSchedFamily =
+        kPipelineName == "qr_tdm_sched" || kPipelineName == "qr_tdm_v4";
     static constexpr bool kIsTdmSchedD128 =
-        kPipelineName == "qr_tdm_sched" && FmhaPipeline::BlockFmhaShape::kQKHeaddim == 128;
+        kIsTdmSchedFamily && FmhaPipeline::BlockFmhaShape::kQKHeaddim == 128;
     static constexpr bool kUseAsyncLdsOStore =
         kIsTdmSchedD128 && kUsesFixedSegmentedLdsArena && sizeof(ODataType) == 2;
     static constexpr index_t kAsyncOStoreBytes          = 16;
@@ -1563,7 +1566,7 @@ struct FmhaFwdKernel
 
     CK_TILE_HOST static bool IsSupportedArgument([[maybe_unused]] const Kargs& kargs)
     {
-        if constexpr(kPipelineName == "qr_tdm_sched")
+        if constexpr(kIsTdmSchedFamily)
         {
             // The generated no-virtual-sink specialization omits the finite
             // sink normalization. kHasSink controls retained mask tokens and
@@ -2804,8 +2807,8 @@ struct FmhaFwdKernel
                 FmhaPipeline::kM0 > 64 && FmhaPipeline::BlockFmhaShape::kQKHeaddim < 256;
             // The scheduled pipelines take the fixed LDS arena path for every tile:
             // qr_tdm_fp8_sched one-wavefront decode tiles and qr_tdm_sched M64 tiles included.
-            constexpr bool kPrefillLdsPath = PrefillCase || kPipelineName == "qr_tdm_fp8_sched" ||
-                                             kPipelineName == "qr_tdm_sched";
+            constexpr bool kPrefillLdsPath =
+                PrefillCase || kPipelineName == "qr_tdm_fp8_sched" || kIsTdmSchedFamily;
             // divide problem
             const auto [i_tile_m, i_tile_n, i_nhead, i_batch] = GetTileIndex(kargs);
             const index_t i_m0                                = i_tile_m * FmhaPipeline::kM0;

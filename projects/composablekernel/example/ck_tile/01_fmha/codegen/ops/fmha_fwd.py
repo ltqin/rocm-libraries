@@ -404,6 +404,7 @@ class FmhaFwdApiTrait:
             "qr_async_trload_v3",
             "qr_tdm",
             "qr_tdm_sched",
+            "qr_tdm_v4",
             "qr_tdm_fp8_sched",
             "qr_tdm_pingpong",
         ]:
@@ -468,6 +469,7 @@ class FmhaFwdApiTrait:
             "qr_async_trload",
             "qr_async_trload_v3",
             "qr_tdm_sched",
+            "qr_tdm_v4",
             "qr_tdm_fp8_sched",
         ]:
             if self.skpad == "t":
@@ -499,6 +501,7 @@ class FmhaFwdApiTrait:
             "qr_async_trload",
             "qr_async_trload_v3",
             "qr_tdm_sched",
+            "qr_tdm_v4",
             "qr_tdm_fp8_sched",
         ]:
             bk0submax = K0_MAX_SUBMAX_MAP[self.bk0max]
@@ -531,6 +534,7 @@ class FmhaFwdApiTrait:
             "qr_async_trload",
             "qr_async_trload_v3",
             "qr_tdm_sched",
+            "qr_tdm_v4",
             "qr_tdm_fp8_sched",
         ]:
             # FP8 sched tiles may have hdim_v below hdim_q (D192/V128), so check V's own width.
@@ -778,11 +782,16 @@ class FmhaFwdApiPool:
                 for i_hdim, ((hdim, hdim_v), pool_by_hdim) in enumerate(
                     item for item in pool_by_dtype.items() if has_traits(item[1])
                 ):
-                    # First match wins: the sched pipelines go first; stable sort keeps tile order.
+                    # First match wins: qr_tdm_v4 (generated only on opt-in), then the sched
+                    # pipelines; stable sort keeps tile order.
+                    dispatch_rank = {
+                        "qr_tdm_v4": 0,
+                        "qr_tdm_sched": 1,
+                        "qr_tdm_fp8_sched": 1,
+                    }
                     traits = sorted(
                         (trait for trait in pool_by_hdim if filter_fn(trait)),
-                        key=lambda trait: trait.pipeline_tag
-                        not in ("qr_tdm_sched", "qr_tdm_fp8_sched"),
+                        key=lambda trait: dispatch_rank.get(trait.pipeline_tag, 2),
                     )
                     max_bm0 = max((trait.bm0 for trait in traits), default=0)
                     inners = str()
@@ -1017,7 +1026,8 @@ class FmhaFwdKernel:
                 "    static_assert(fmha_pipeline_problem::kBlockPerCu == k_::kBlockPerCu,\n"
                 f'                  "{self.F_pipeline.tag} codegen occupancy must match '
                 'policy tuning");\n'
-                if self.F_pipeline.tag in ("qr_tdm_sched", "qr_tdm_fp8_sched")
+                if self.F_pipeline.tag
+                in ("qr_tdm_sched", "qr_tdm_v4", "qr_tdm_fp8_sched")
                 else ""
             ),
             F_pipeline_enum=PIPELINE_ENUM_MAP[self.F_pipeline.tag],
@@ -1032,7 +1042,7 @@ class FmhaFwdKernel:
             # Virtual sink: none in qr_tdm_sched, F_sink in qr_tdm_fp8_sched; API checks sink_ptr.
             F_pipeline_extra_args=(
                 ", ck_tile::FmhaTdmSchedPolicyFor<fmha_pipeline_problem>, false"
-                if self.F_pipeline.tag == "qr_tdm_sched"
+                if self.F_pipeline.tag in ("qr_tdm_sched", "qr_tdm_v4")
                 else (
                     ", ck_tile::FmhaTdmSchedFp8PolicyFor<fmha_pipeline_problem>, "
                     + BOOL_MAP[self.F_pipeline.F_sink]
@@ -2423,7 +2433,15 @@ class KernelComponentFactoryGfx125(CompatibilityRuleFactory):
         def check_qr_tdm_sched_codegen_compatibility(
             problem_ctx: ProblemContext, kernel_ctx: KernelContext
         ) -> bool:
-            is_qr_tdm_sched_pipeline = kernel_ctx.pipeline.tag == "qr_tdm_sched"
+            # qr_tdm_v4 runs on the sched D128 M128 tile.
+            is_qr_tdm_v4_pipeline = kernel_ctx.pipeline.tag == "qr_tdm_v4"
+            is_qr_tdm_sched_pipeline = (
+                kernel_ctx.pipeline.tag == "qr_tdm_sched" or is_qr_tdm_v4_pipeline
+            )
+            if is_qr_tdm_v4_pipeline and (
+                problem_ctx.hdim != 128 or kernel_ctx.tile.F_bm0 != 128
+            ):
+                return False
             matches_qr_tdm_sched_dtype_and_dims = (
                 problem_ctx.dtype in cls._DT_FP16_BF16
                 and (problem_ctx.hdim, problem_ctx.hdim_v) in cls._QR_TDM_SCHED_TILES
@@ -2761,6 +2779,13 @@ class KernelComponentFactoryGfx125(CompatibilityRuleFactory):
                         "(t.is_group_mode || a.batch_stride_o % 8 == 0) && "
                         "127 * static_cast<uint64_t>(a.stride_o) * 2 + 256 <= (uint64_t{1} << 32)"
                     )
+                if hdim == 128:
+                    # Opt-in (see FILTER_OPT_IN_PIPELINES); the API dispatch ranks it first.
+                    for mask, lse in itertools.product(
+                        get_mask_map(mask_impl).keys(), ["t", "f"]
+                    ):
+                        pipelines.append(FmhaFwdPipeline("qr_tdm_v4", "row", "f", "f", "t", "t", "f", "no", lse, "f", qscale, mask, "f", "f", "f", F_constraint=sched_constraint))  # fmt: skip
+                        pipelines.append(FmhaFwdPipeline("qr_tdm_v4", "row", "t", "t", "t", "t", "f", "no", lse, "f", qscale, mask, "f", "f", "f", F_constraint=sched_constraint))  # fmt: skip
                 for mask, lse in itertools.product(
                     get_mask_map(mask_impl).keys(), ["t", "f"]
                 ):
@@ -3352,6 +3377,10 @@ def with_max_logits_variants(
     ]
 
 
+# Pipelines generated only when a --filter pattern names their tag; no wildcard selects them.
+FILTER_OPT_IN_PIPELINES = ("qr_tdm_v4",)
+
+
 def get_fwd_blobs(
     targets: List[str], kernel_filter: Optional[str], receipt, optdim_list, mask_impl
 ) -> Tuple[FmhaFwdApiPool, List[FmhaFwdKernel]]:
@@ -3412,6 +3441,10 @@ def get_fwd_blobs(
                 kernel = create_kernel(factory.arch, problem_ctx, kernel_ctx)
                 if not any(
                     fnmatch.fnmatch(kernel.name, pattern) for pattern in filters
+                ):
+                    continue
+                if pipeline.tag in FILTER_OPT_IN_PIPELINES and not any(
+                    pipeline.tag in pattern for pattern in filters
                 ):
                     continue
                 if (

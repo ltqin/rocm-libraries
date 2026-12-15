@@ -129,7 +129,7 @@ inline std::string get_device_name() {
     return value == nullptr ? "gfx1250" : value;
 }
 template <bool> struct SimplifiedGenericAttentionMask {};
-enum class BlockFmhaPipelineEnum { QRKSVS, QRKSVS_TDM, QRKSVS_TDM_SCHED, QRKSVS_TDM_PINGPONG, QRKSVS_TDM_SCHED_FP8 };
+enum class BlockFmhaPipelineEnum { QRKSVS, QRKSVS_TDM, QRKSVS_TDM_SCHED, QRKSVS_TDM_PINGPONG, QRKSVS_TDM_SCHED_FP8, QRKSVS_TDM_V4 };
 enum class BlockAttentionBiasEnum { NO_BIAS, ELEMENTWISE_BIAS, ALIBI };
 enum class BlockAttentionQuantScaleEnum { NO_SCALE, PERTENSOR, BLOCKSCALE, KV_BLOCKSCALE, MX, PERHEAD };
 }
@@ -2923,6 +2923,7 @@ class TestGfx125V128Codegen(unittest.TestCase):
             # qr_tdm_pingpong LSE instances keep the default
             d128.replace("qr_tdm_sched", "qr_tdm_pingpong"),
             d128.replace("qr_tdm_sched", "qr_tdm_pingpong").replace("_nlse_", "_lse_"),
+            d128.replace("qr_tdm_sched", "qr_tdm_v4"),
         ]
         with tempfile.TemporaryDirectory() as directory:
             script = Path(directory) / "flags.cmake"
@@ -2947,7 +2948,7 @@ class TestGfx125V128Codegen(unittest.TestCase):
                 self.assertTrue(line.startswith(f"{i}:"))
                 self.assertEqual(
                     "-amdgpu-expert-scheduling-mode" in line,
-                    i in (0, 1, 2, 3, 5, 12, 13, 14),
+                    i in (0, 1, 2, 3, 5, 12, 13, 14, 16),
                 )
                 self.assertNotIn("-wwm-regalloc=fast", line)
 
@@ -3605,6 +3606,55 @@ int main() {
             )[0],
             pingpong_ids,
         )
+
+
+class TestGfx125QrTdmV4OptIn(unittest.TestCase):
+    def _blobs(self, kernel_filter):
+        return get_fwd_blobs(
+            targets=["gfx1250"],
+            kernel_filter=kernel_filter,
+            receipt=0,
+            optdim_list=[128],
+            mask_impl="simplified",
+        )
+
+    def test_wildcard_filters_do_not_select_v4(self):
+        for kernel_filter in (None, "*", "*_d128_bf16_*", "*_qr_tdm_*"):
+            with self.subTest(kernel_filter=kernel_filter):
+                _, kernels = self._blobs(kernel_filter)
+                self.assertTrue(kernels)
+                self.assertFalse(
+                    any(kernel.F_pipeline.tag == "qr_tdm_v4" for kernel in kernels)
+                )
+
+    def test_named_filter_selects_v4_on_the_sched_d128_m128_tile(self):
+        _, kernels = self._blobs("*_qr_tdm_v4_*")
+        self.assertTrue(kernels)
+        sched_tile_names = {
+            tile.name
+            for tile in KernelComponentFactoryGfx125._QR_TDM_SCHED_TILES[(128, 128)]
+            if tile.F_bm0 == 128
+        }
+        for kernel in kernels:
+            self.assertEqual(kernel.F_pipeline.tag, "qr_tdm_v4")
+            self.assertIn(kernel.F_dtype, ("fp16", "bf16"))
+            self.assertEqual(kernel.F_hdim, 128)
+            self.assertIn(kernel.F_tile.name, sched_tile_names)
+            self.assertIn("qr_tdm_v4 codegen occupancy must match", kernel.render())
+        self.assertEqual({kernel.F_mode for kernel in kernels}, {"batch", "group"})
+
+    def test_v4_precedes_sched_when_both_are_generated(self):
+        api_pool, kernels = self._blobs("*_bf16_*_qr_tdm_sched_*|*_bf16_*_qr_tdm_v4_*")
+        self.assertEqual(
+            {kernel.F_pipeline.tag for kernel in kernels},
+            {"qr_tdm_sched", "qr_tdm_v4"},
+        )
+        with tempfile.TemporaryDirectory() as output_dir:
+            output_path = Path(output_dir)
+            write_fwd_api(api_pool, output_path)
+            api = (output_path / "fmha_fwd_api.cpp").read_text()
+        self.assertLess(api.index("QRKSVS_TDM_V4"), api.index("QRKSVS_TDM_SCHED"))
+
 
 class TestGfx125PaddingPruning(unittest.TestCase):
     @staticmethod
