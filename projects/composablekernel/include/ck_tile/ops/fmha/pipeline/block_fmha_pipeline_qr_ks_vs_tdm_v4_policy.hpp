@@ -21,7 +21,39 @@ struct BlockFmhaPipelineQRKSVSTdmV4Policy
     using typename Base::OutputFragments;
     using typename Base::ScoreSoftmax;
 
-    static constexpr bool kPinPBeforePv = true;
+    using typename Base::PreparedLdsReadContext;
+
+    static constexpr bool kPinPBeforePv              = true;
+    static constexpr bool kPrepareLeadFirstTailBases = true;
+
+    // Forms every read base of the iteration here, next to the iteration's first barrier, and
+    // keeps them opaque. A base formed between WMMAs mixes VALU classes there, with the cost
+    // described at PinP.
+    template <typename Problem, typename KTileView, typename VTileWindow>
+    CK_TILE_DEVICE static void
+    PrepareIterationLdsReads(PreparedLdsReadContext& prepared_context,
+                             const KTileView& k_lds_read_view,
+                             typename Geometry::KDataType* k_lds_write_ptr,
+                             const VTileWindow& v_lds_read_window,
+                             typename Geometry::KDataType* k_lds_read_ptr)
+    {
+        Base::template PrepareIterationLdsReads<Problem>(
+            prepared_context, k_lds_read_view, k_lds_write_ptr, v_lds_read_window, k_lds_read_ptr);
+        prepared_context.v0 = FmhaTdmPreparedKRead::Prepare<0>(v_lds_read_window);
+        auto pv_k_window    = make_tile_window(
+            k_lds_read_view,
+            make_tuple(number<Geometry::kQkSuColumns>{}, number<Geometry::kHeadDimQK>{}),
+            {0, 0},
+            Base::template MakeKSuRegTileDistribution<Problem>());
+        pv_k_window.set_bottom_tensor_view_data_ptr(k_lds_read_ptr);
+        prepared_context.pv_k0 = FmhaTdmPreparedKRead::Prepare<0>(pv_k_window);
+#if defined(__HIP_DEVICE_COMPILE__)
+        asm volatile(""
+                     : "+v"(prepared_context.qk_stage0.byte_address),
+                       "+v"(prepared_context.v0.byte_address),
+                       "+v"(prepared_context.pv_k0.byte_address));
+#endif
+    }
 
     // Makes the whole 16-bit P opaque at this point, so its conversions stay ahead of the PV
     // stages. A conversion left to sink between the PV WMMAs mixes VALU classes there, and

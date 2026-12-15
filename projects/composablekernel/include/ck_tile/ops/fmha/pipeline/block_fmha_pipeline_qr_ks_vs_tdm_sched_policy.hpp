@@ -66,6 +66,11 @@ struct BlockFmhaPipelineQRKSVSTdmSchedPolicy : BlockFmhaPipelineQRKSVSTdmDefault
         FmhaTdmPreparedKRead::Address pv_k0{};
     };
 
+    // Whether the lead-first placement reads the QK tail's V rows and the last PV stage's K rows
+    // from PreparedLdsReadContext::v0 and pv_k0. The policy's PrepareIterationLdsReads must then
+    // fill both.
+    static constexpr bool kPrepareLeadFirstTailBases = false;
+
     template <typename Problem>
     CK_TILE_HOST_DEVICE static constexpr bool UseEarlyLdsBases()
     {
@@ -358,7 +363,8 @@ struct BlockFmhaPipelineQRKSVSTdmSchedPolicy : BlockFmhaPipelineQRKSVSTdmDefault
         constexpr bool kUseAffineKRead = Stage < Geometry::kQkStages - 1;
         constexpr bool kUsePreparedTailBase =
             Stage == Geometry::kQkStages - 1 &&
-            Mode::SelectedPolicy::template UseEarlyLdsBases<Problem>();
+            (Mode::SelectedPolicy::template UseEarlyLdsBases<Problem>() ||
+             Mode::SelectedPolicy::kPrepareLeadFirstTailBases);
 
         const auto affine_k0 = [&]() {
             if constexpr(kUseAffineKRead)
@@ -516,7 +522,10 @@ struct BlockFmhaPipelineQRKSVSTdmSchedPolicy : BlockFmhaPipelineQRKSVSTdmDefault
                 }
                 else
                 {
-                    affine_k0 = FmhaTdmPreparedKRead::Prepare<0>(b_lds_window);
+                    if constexpr(Mode::SelectedPolicy::kPrepareLeadFirstTailBases)
+                        affine_k0 = prepared_context.pv_k0;
+                    else
+                        affine_k0 = FmhaTdmPreparedKRead::Prepare<0>(b_lds_window);
                     FmhaTdmAffineKRead::Load<Stage, 0, kKPhysicalStride>(
                         next_b_block_tensor, b_lds_window, affine_k0);
                 }
