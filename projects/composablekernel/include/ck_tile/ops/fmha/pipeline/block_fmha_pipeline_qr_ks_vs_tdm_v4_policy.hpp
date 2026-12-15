@@ -23,6 +23,44 @@ struct BlockFmhaPipelineQRKSVSTdmV4Policy
 
     static constexpr bool kPinPBeforePv = true;
 
+    // Makes the whole 16-bit P opaque at this point, so its conversions stay ahead of the PV
+    // stages. A conversion left to sink between the PV WMMAs mixes VALU classes there, and
+    // every LDS read into a register a pending VALU has read then drains the whole WMMA
+    // pipeline (s_wait_alu depctr_va_vdst(0)). One statement for all dwords: an inline-asm use
+    // waits for the VALU that wrote its operand, so separate statements would each drain.
+    template <typename Buffer>
+    CK_TILE_DEVICE static void PinP(Buffer& buffer)
+    {
+#if defined(__HIP_DEVICE_COMPILE__)
+        static_assert(sizeof(Buffer) == 64 * sizeof(float), "PinP lists 64 dwords");
+        using Dwords  = ext_vector_t<float, 64>;
+        Dwords dwords = bit_cast<Dwords>(buffer);
+        float d[64];
+#pragma unroll
+        for(index_t i = 0; i < 64; ++i)
+            d[i] = dwords[i];
+#define CK_TILE_V4_PIN8(i)                                                                      \
+    "+v"(d[i]), "+v"(d[i + 1]), "+v"(d[i + 2]), "+v"(d[i + 3]), "+v"(d[i + 4]), "+v"(d[i + 5]), \
+        "+v"(d[i + 6]), "+v"(d[i + 7])
+        asm volatile(""
+                     : CK_TILE_V4_PIN8(0),
+                       CK_TILE_V4_PIN8(8),
+                       CK_TILE_V4_PIN8(16),
+                       CK_TILE_V4_PIN8(24),
+                       CK_TILE_V4_PIN8(32),
+                       CK_TILE_V4_PIN8(40),
+                       CK_TILE_V4_PIN8(48),
+                       CK_TILE_V4_PIN8(56));
+#undef CK_TILE_V4_PIN8
+#pragma unroll
+        for(index_t i = 0; i < 64; ++i)
+            dwords[i] = d[i];
+        buffer = bit_cast<Buffer>(dwords);
+#else
+        (void)buffer;
+#endif
+    }
+
     // In log2 units. P is at most 2^kRebaseThreshold, which a 16-bit P holds without overflow.
     static constexpr float kRebaseThreshold = 8.0f;
 

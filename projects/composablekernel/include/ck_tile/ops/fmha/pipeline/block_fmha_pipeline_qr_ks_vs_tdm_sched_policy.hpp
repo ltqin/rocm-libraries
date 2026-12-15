@@ -256,34 +256,8 @@ struct BlockFmhaPipelineQRKSVSTdmSchedPolicy : BlockFmhaPipelineQRKSVSTdmDefault
 #endif
     }
 
-    // Whether gemm_1's P operand is materialized ahead of the PV stages (see PinFragment).
+    // Whether gemm_1's P operand is materialized ahead of the PV stages, by the policy's PinP.
     static constexpr bool kPinPBeforePv = false;
-
-    // Makes a fragment's value opaque at this point, one 32-bit operand per dword as in
-    // KeepFragmentAlive, so the instructions that compute it stay ahead of what follows. A
-    // conversion left to sink between the PV WMMAs mixes VALU classes there, and every LDS
-    // read into a register a pending VALU has read then drains the whole WMMA pipeline
-    // (s_wait_alu depctr_va_vdst(0)).
-    template <typename Buffer>
-    CK_TILE_DEVICE static void PinFragment(Buffer& buffer)
-    {
-#if defined(__HIP_DEVICE_COMPILE__)
-        static_assert(sizeof(Buffer) % 4 == 0);
-        constexpr index_t kDwords = sizeof(Buffer) / 4;
-        using Dwords              = ext_vector_t<float, kDwords>;
-        Dwords dwords             = bit_cast<Dwords>(buffer);
-#pragma unroll
-        for(index_t i = 0; i < kDwords; ++i)
-        {
-            float dword = dwords[i];
-            asm volatile("" : "+v"(dword));
-            dwords[i] = dword;
-        }
-        buffer = bit_cast<Buffer>(dwords);
-#else
-        (void)buffer;
-#endif
-    }
 
     // The B (K) slice that RunQkSuWmma<WmmaOrdinal> passes to the warp GEMM. RunQkSuWmma takes its
     // B operand from here, so the keep-alive below holds exactly the slice the WMMA reads.

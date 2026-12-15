@@ -164,14 +164,13 @@ struct BlockFmhaPipelineQRKSVSTdmSched
         using p_bulk_t          = array<PDataType, kPSub>;
         static_for<0, kPMI, 1>{}([&](auto mi) {
             static_for<0, kPKI, 1>{}([&](auto ki) {
-                auto bulk =
-                    p_src.get_thread_buffer().template get_as<p_bulk_t>(number<mi * kPKI + ki>{});
-                if constexpr(Policy::kPinPBeforePv)
-                    Policy::PinFragment(bulk);
-                p_tile.get_thread_buffer().template set_as<p_bulk_t>(number<ki * kPMI + mi>{},
-                                                                     bulk);
+                p_tile.get_thread_buffer().template set_as<p_bulk_t>(
+                    number<ki * kPMI + mi>{},
+                    p_src.get_thread_buffer().template get_as<p_bulk_t>(number<mi * kPKI + ki>{}));
             });
         });
+        if constexpr(Policy::kPinPBeforePv)
+            Policy::PinP(p_tile.get_thread_buffer());
         return p_tile;
     }
 
