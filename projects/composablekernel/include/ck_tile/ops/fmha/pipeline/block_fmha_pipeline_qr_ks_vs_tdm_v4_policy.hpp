@@ -21,6 +21,8 @@ struct BlockFmhaPipelineQRKSVSTdmV4Policy
     using typename Base::OutputFragments;
     using typename Base::ScoreSoftmax;
 
+    static constexpr bool kPinPBeforePv = true;
+
     // In log2 units. P is at most 2^kRebaseThreshold, which a 16-bit P holds without overflow.
     static constexpr float kRebaseThreshold = 8.0f;
 
