@@ -19,6 +19,16 @@
 
 namespace ck_tile {
 
+// Phases of one main-loop iteration. A wave runs its WMMAs as Pv of one tile, Qk of the next,
+// then Softmax; Done follows the last iteration.
+enum class FmhaTdmSchedLoopPhase
+{
+    Qk,
+    Softmax,
+    Pv,
+    Done
+};
+
 template <typename Geometry_,
           typename Tuning_,
           typename TileSchedule_ = FmhaTdmSchedDefaultScheduleFor<Geometry_>>
@@ -58,6 +68,12 @@ struct BlockFmhaPipelineQRKSVSTdmSchedPolicy : BlockFmhaPipelineQRKSVSTdmDefault
     static constexpr bool kPrefetchTailDrain       = Tuning::kTailDrain;
     static_assert(kKPrefetchTensorCount == 0 || kKPrefetchTensorCount == 1);
     static_assert(kVPrefetchTensorCount == 0 || kVPrefetchTensorCount == 1);
+
+    // Called as the main loop enters each phase.
+    template <FmhaTdmSchedLoopPhase Phase>
+    CK_TILE_DEVICE static void EnterLoopPhase()
+    {
+    }
 
     struct PreparedLdsReadContext
     {

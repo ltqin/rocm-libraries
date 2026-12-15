@@ -644,6 +644,7 @@ struct BlockFmhaPipelineQRKSVSTdmSched
             };
 
             auto run_pv = [&](const auto& p_tile) {
+                Policy::template EnterLoopPhase<FmhaTdmSchedLoopPhase::Pv>();
                 if constexpr(1 < k1_loops)
                 {
                     static_for<0, k1_loops - 1, 1>{}([&](auto i_k1) {
@@ -710,6 +711,7 @@ struct BlockFmhaPipelineQRKSVSTdmSched
             };
 
             auto run_qk = [&] {
+                Policy::template EnterLoopPhase<FmhaTdmSchedLoopPhase::Qk>();
                 // STAGE 1, QK gemm
                 clear_tile(s_acc); // initialize C
                 constexpr auto gemm_0_su  = Policy::template GetQKBlockGemmSu<Problem>();
@@ -944,6 +946,7 @@ struct BlockFmhaPipelineQRKSVSTdmSched
             };
 
             auto run_softmax = [&] {
+                Policy::template EnterLoopPhase<FmhaTdmSchedLoopPhase::Softmax>();
                 // Gemm1
                 auto s_new = cast_tile<SMPLComputeDataType>(s_acc); // S{j}
 
@@ -1011,6 +1014,8 @@ struct BlockFmhaPipelineQRKSVSTdmSched
                 i_total_loops++;
             }
         } while(kUseCountdownLoop ? remaining_loops > 0 : i_total_loops < num_pipeline_loop);
+
+        Policy::template EnterLoopPhase<FmhaTdmSchedLoopPhase::Done>();
 
         // Reconstruct the CK tensor only at the final normalization boundary.
         auto output = Policy::OutputFragments::template Reconstruct<OaccBlockTileType>(o_acc);

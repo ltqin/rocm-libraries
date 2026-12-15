@@ -26,6 +26,23 @@ struct BlockFmhaPipelineQRKSVSTdmV4Policy
     static constexpr bool kPinPBeforePv              = true;
     static constexpr bool kPrepareLeadFirstTailBases = true;
 
+    // Wave priority by loop phase. The waves sharing a SIMD share its matrix unit, so the
+    // softmax of one runs beside the WMMAs of the other only while their phases differ. The wave
+    // further into its WMMA phase wins the unit, which separates two waves that entered it
+    // together; a wave in softmax yields to both.
+    template <FmhaTdmSchedLoopPhase Phase>
+    CK_TILE_DEVICE static void EnterLoopPhase()
+    {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx125__)
+        if constexpr(Phase == FmhaTdmSchedLoopPhase::Pv)
+            __builtin_amdgcn_s_setprio(1);
+        else if constexpr(Phase == FmhaTdmSchedLoopPhase::Qk)
+            __builtin_amdgcn_s_setprio(2);
+        else
+            __builtin_amdgcn_s_setprio(0);
+#endif
+    }
+
     // Forms every read base of the iteration here, next to the iteration's first barrier, and
     // keeps them opaque. A base formed between WMMAs mixes VALU classes there, with the cost
     // described at PinP.
