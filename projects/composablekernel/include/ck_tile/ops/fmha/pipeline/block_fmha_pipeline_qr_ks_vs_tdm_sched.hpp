@@ -949,35 +949,8 @@ struct BlockFmhaPipelineQRKSVSTdmSched
                     static_assert(kNWarp == 1);
                     static_assert(std::is_same_v<SaccDataType, float> &&
                                   std::is_same_v<SMPLComputeDataType, float>);
-                    float delta_m0;
-                    float delta_m1;
-                    Schedule::template RunSplitSoftmax<Mode>(
-                        [&]() {
-                            Policy::template RunSplitSoftmaxPart01<Problem>(
-                                s_new, m, scale_s, delta_m0, delta_m1);
-                        },
-                        [&]() { s_wait_tensorcnt_barrier<Policy::kVPrefetchTensorCount>(); },
-                        [&](auto ordinal) {
-                            const float scale_m0 = Mode::kEarlyOutputRescale
-                                                       ? SplitSoftmax::Exp2(delta_m0)
-                                                       : pv_output_scale_m0;
-                            const float scale_m1 = Mode::kEarlyOutputRescale
-                                                       ? SplitSoftmax::Exp2(delta_m1)
-                                                       : pv_output_scale_m1;
-                            Policy::template RescaleOutputFragment<decltype(ordinal)::value>(
-                                o_acc, scale_m0, scale_m1);
-                        },
-                        [&](auto) {
-                            Policy::template RunSplitSoftmaxPart2AndGetScale<Problem>(
-                                s_new,
-                                m,
-                                l,
-                                scale_s,
-                                delta_m0,
-                                delta_m1,
-                                pv_output_scale_m0,
-                                pv_output_scale_m1);
-                        });
+                    Policy::template RunTileSoftmax<Problem, Mode>(
+                        s_new, m, l, o_acc, scale_s, pv_output_scale_m0, pv_output_scale_m1);
                     return MakePForGemm1<decltype(gemm_1)>(s_new);
                 }();
                 return p_tile;

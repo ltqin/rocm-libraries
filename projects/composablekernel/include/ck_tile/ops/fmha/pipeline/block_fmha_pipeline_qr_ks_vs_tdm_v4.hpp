@@ -5,13 +5,15 @@
 
 #include "ck_tile/core.hpp"
 #include "ck_tile/ops/fmha/pipeline/block_fmha_pipeline_qr_ks_vs_tdm_sched.hpp"
+#include "ck_tile/ops/fmha/pipeline/block_fmha_pipeline_qr_ks_vs_tdm_v4_policy.hpp"
 
 namespace ck_tile {
 
 // gfx125 forward pipeline for native 16-bit D128/V128 on the 128x128 tile. It shares
-// qr_tdm_sched's problem, policy, LDS arena and kernel paths and runs its main loop.
+// qr_tdm_sched's problem, LDS arena, kernel paths and main loop; the online softmax is the
+// policy's (see BlockFmhaPipelineQRKSVSTdmV4Policy).
 template <typename Problem_,
-          typename Policy_        = FmhaTdmSchedPolicyFor<Problem_>,
+          typename Policy_        = FmhaTdmV4PolicyFor<Problem_>,
           bool EnableVirtualSink_ = false>
 struct BlockFmhaPipelineQRKSVSTdmV4
     : BlockFmhaPipelineQRKSVSTdmSched<Problem_, Policy_, EnableVirtualSink_>

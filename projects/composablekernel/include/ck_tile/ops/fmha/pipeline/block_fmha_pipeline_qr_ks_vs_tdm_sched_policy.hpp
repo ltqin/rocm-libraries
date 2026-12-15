@@ -779,6 +779,47 @@ struct BlockFmhaPipelineQRKSVSTdmSchedPolicy : BlockFmhaPipelineQRKSVSTdmDefault
             [&](auto element) { fragment[decltype(element)::value] *= scale; });
     }
 
+    // Softmax of one KV tile in the main loop, with the output rescale where Mode places it.
+    // A derived policy replaces it to change the online-softmax update.
+    template <typename Problem,
+              typename Mode,
+              typename ScoreTensor,
+              typename RowTensor,
+              typename Fragments>
+    CK_TILE_DEVICE static void RunTileSoftmax(ScoreTensor& score,
+                                              RowTensor& row_max,
+                                              RowTensor& row_sum,
+                                              Fragments& output,
+                                              float log2e_scale,
+                                              float& pv_output_scale_m0,
+                                              float& pv_output_scale_m1)
+    {
+        float delta_m0;
+        float delta_m1;
+        Schedule::template RunSplitSoftmax<Mode>(
+            [&]() {
+                RunSplitSoftmaxPart01<Problem>(score, row_max, log2e_scale, delta_m0, delta_m1);
+            },
+            [&]() { s_wait_tensorcnt_barrier<kVPrefetchTensorCount>(); },
+            [&](auto ordinal) {
+                const float scale_m0 =
+                    Mode::kEarlyOutputRescale ? ScoreSoftmax::Exp2(delta_m0) : pv_output_scale_m0;
+                const float scale_m1 =
+                    Mode::kEarlyOutputRescale ? ScoreSoftmax::Exp2(delta_m1) : pv_output_scale_m1;
+                RescaleOutputFragment<decltype(ordinal)::value>(output, scale_m0, scale_m1);
+            },
+            [&](auto) {
+                RunSplitSoftmaxPart2AndGetScale<Problem>(score,
+                                                         row_max,
+                                                         row_sum,
+                                                         log2e_scale,
+                                                         delta_m0,
+                                                         delta_m1,
+                                                         pv_output_scale_m0,
+                                                         pv_output_scale_m1);
+            });
+    }
+
     template <typename Problem,
               bool WaitTensorAfterMax = false,
               typename ScoreTensor,

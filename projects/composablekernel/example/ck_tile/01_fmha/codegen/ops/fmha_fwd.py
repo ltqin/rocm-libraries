@@ -1042,7 +1042,7 @@ class FmhaFwdKernel:
             # Virtual sink: none in qr_tdm_sched, F_sink in qr_tdm_fp8_sched; API checks sink_ptr.
             F_pipeline_extra_args=(
                 ", ck_tile::FmhaTdmSchedPolicyFor<fmha_pipeline_problem>, false"
-                if self.F_pipeline.tag in ("qr_tdm_sched", "qr_tdm_v4")
+                if self.F_pipeline.tag == "qr_tdm_sched"
                 else (
                     ", ck_tile::FmhaTdmSchedFp8PolicyFor<fmha_pipeline_problem>, "
                     + BOOL_MAP[self.F_pipeline.F_sink]

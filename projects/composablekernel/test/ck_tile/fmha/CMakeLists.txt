@@ -407,6 +407,9 @@ if(SUPPORTED_GPU_TARGETS MATCHES "gfx125")
     add_qr_tdm_sched_gtest(test_ck_tile_fmha_qr_tdm_sched_softmax
         test_qr_tdm_sched_softmax.cpp)
     target_compile_options(test_ck_tile_fmha_qr_tdm_sched_softmax PRIVATE -Wno-float-equal)
+    add_qr_tdm_sched_gtest(test_ck_tile_fmha_qr_tdm_v4_softmax
+        test_qr_tdm_v4_softmax.cpp)
+    target_compile_options(test_ck_tile_fmha_qr_tdm_v4_softmax PRIVATE -Wno-float-equal)
     add_qr_tdm_sched_gtest(test_ck_tile_fmha_qr_tdm_sched_fragments
         test_qr_tdm_sched_fragments.cpp)
     target_compile_options(test_ck_tile_fmha_qr_tdm_sched_fragments PRIVATE -Wno-float-equal)

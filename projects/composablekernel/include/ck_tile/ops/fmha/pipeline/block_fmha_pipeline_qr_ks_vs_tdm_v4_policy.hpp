@@ -1,0 +1,112 @@
+// Copyright (c) Advanced Micro Devices, Inc., or its affiliates.
+// SPDX-License-Identifier: MIT
+
+#pragma once
+
+#include "ck_tile/core.hpp"
+#include "ck_tile/ops/fmha/pipeline/block_fmha_pipeline_qr_ks_vs_tdm_sched_policy.hpp"
+
+namespace ck_tile {
+
+// qr_tdm_sched's policy with a lazily rebased online softmax: row_max holds the reference
+// maximum the exponentials, row_sum and the output are relative to, which trails the running
+// row maximum by at most kRebaseThreshold. LSE and the final normalization read row_max and
+// row_sum as a pair, so they need no change.
+template <typename Geometry_, typename Tuning_>
+struct BlockFmhaPipelineQRKSVSTdmV4Policy
+    : BlockFmhaPipelineQRKSVSTdmSchedPolicy<Geometry_, Tuning_>
+{
+    using Base = BlockFmhaPipelineQRKSVSTdmSchedPolicy<Geometry_, Tuning_>;
+    using typename Base::Geometry;
+    using typename Base::OutputFragments;
+    using typename Base::ScoreSoftmax;
+
+    // In log2 units. P is at most 2^kRebaseThreshold, which a 16-bit P holds without overflow.
+    static constexpr float kRebaseThreshold = 8.0f;
+
+    // True in every lane when the predicate holds in any lane of the wave.
+    CK_TILE_DEVICE static bool AnyLane(bool lane_predicate)
+    {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx125__)
+        return __builtin_amdgcn_ballot_w32(lane_predicate) != 0;
+#else
+        return lane_predicate;
+#endif
+    }
+
+    // The reference moves, and the output and row_sum are rescaled, only when some row of the
+    // wave gained more than kRebaseThreshold over its reference; then every row of the wave
+    // rebases, which keeps the branch uniform. A row without a reference yet (-inf) has a zero
+    // output and row_sum, so it takes the tile maximum without a rescale.
+    template <typename Problem,
+              typename Mode,
+              typename ScoreTensor,
+              typename RowTensor,
+              typename Fragments>
+    CK_TILE_DEVICE static void RunTileSoftmax(ScoreTensor& score,
+                                              RowTensor& row_max,
+                                              RowTensor& row_sum,
+                                              Fragments& output,
+                                              float log2e_scale,
+                                              float& pv_output_scale_m0,
+                                              float& pv_output_scale_m1)
+    {
+        static_assert(Mode::kEarlyOutputRescale && Geometry::kQkMIter == 2,
+                      "qr_tdm_v4 softmax is written for the D128 M128 tile");
+
+        const float base_m0 = row_max.get_thread_buffer()[number<0>{}];
+        const float base_m1 = row_max.get_thread_buffer()[number<1>{}];
+        float delta_m0;
+        float delta_m1;
+        Base::template RunSplitSoftmaxPart01<Problem>(
+            score, row_max, log2e_scale, delta_m0, delta_m1);
+        if constexpr(Mode::kDeferTensorReady)
+            s_wait_tensorcnt_barrier<Base::kVPrefetchTensorCount>();
+
+        const bool has_base_m0 = base_m0 > -numeric<float>::infinity();
+        const bool has_base_m1 = base_m1 > -numeric<float>::infinity();
+        const bool rebase      = AnyLane((has_base_m0 && delta_m0 < -kRebaseThreshold) ||
+                                    (has_base_m1 && delta_m1 < -kRebaseThreshold));
+        // Row state of both outcomes, selected ahead of the branch and kept opaque: folded
+        // into the branch it becomes an else block, and the output fragments are then copied
+        // to new registers instead of being rescaled in place.
+        float next_max_m0 =
+            !rebase && has_base_m0 ? base_m0 : float{row_max.get_thread_buffer()[number<0>{}]};
+        float next_max_m1 =
+            !rebase && has_base_m1 ? base_m1 : float{row_max.get_thread_buffer()[number<1>{}]};
+        float sum_delta_m0 = rebase ? delta_m0 : 0.0f;
+        float sum_delta_m1 = rebase ? delta_m1 : 0.0f;
+        asm volatile(
+            ""
+            : "+v"(next_max_m0), "+v"(next_max_m1), "+v"(sum_delta_m0), "+v"(sum_delta_m1));
+        if(rebase)
+        {
+            const float scale_m0 = ScoreSoftmax::Exp2(delta_m0);
+            const float scale_m1 = ScoreSoftmax::Exp2(delta_m1);
+            static_for<0, OutputFragments::kNumFragments, 1>{}([&](auto ordinal) {
+                Base::template RescaleOutputFragment<decltype(ordinal)::value>(
+                    output, scale_m0, scale_m1);
+            });
+        }
+        row_max.get_thread_buffer()[number<0>{}] = next_max_m0;
+        row_max.get_thread_buffer()[number<1>{}] = next_max_m1;
+        delta_m0                                 = sum_delta_m0;
+        delta_m1                                 = sum_delta_m1;
+
+        Base::template RunSplitSoftmaxPart2AndGetScale<Problem>(score,
+                                                                row_max,
+                                                                row_sum,
+                                                                log2e_scale,
+                                                                delta_m0,
+                                                                delta_m1,
+                                                                pv_output_scale_m0,
+                                                                pv_output_scale_m1);
+    }
+};
+
+template <typename Problem>
+using FmhaTdmV4PolicyFor =
+    BlockFmhaPipelineQRKSVSTdmV4Policy<FmhaTdmSchedGeometryFor<Problem>,
+                                       FmhaTdmSchedDefaultTuning<FmhaTdmSchedGeometryFor<Problem>>>;
+
+} // namespace ck_tile
