@@ -151,6 +151,13 @@ struct BlockFmhaPipelineQRKSVSTdmSched
     static constexpr float kLog2e            = detail::kFmhaTdmLog2e;
     static constexpr float kInvLog2e         = detail::kFmhaTdmInvLog2e;
     static constexpr bool kIsPagedKV         = ProblemView::kIsPagedKV;
+    // The row reference of the reference-free softmax is 0, which the LSE and the sink-token
+    // paths do not model; fp16 lacks the exponent range for unnormalized P. The unmasked M256
+    // loop is excluded: without the output rescale its accumulators stay live across the whole
+    // loop and the register allocator spills them.
+    static constexpr bool kReferenceFreeSoftmax =
+        Policy::kReferenceFreeSoftmax && !kStoreLSE && !kHasSink &&
+        std::is_same_v<QDataType, bf16_t> && (Policy::Geometry::kM == 128 || FmhaMask::IsMasking);
 
     static_assert(CK_TILE_FMHA_FWD_FAST_EXP2,
                   "qr_tdm_sched: every softmax site calls exp2, so log2(e) must be folded into "
@@ -778,6 +785,8 @@ struct BlockFmhaPipelineQRKSVSTdmSched
             s_wait_tensorcnt_barrier<0>();
         }
         auto q_tile = load_tile(q_lds_read_window);
+        if constexpr(kReferenceFreeSoftmax)
+            Policy::PrescaleQ(q_tile, scale_s);
 
         block_sync_lds<0>();
         // Fixed TDM prologue: current K/V and the first look-ahead K buffer. With
@@ -1114,43 +1123,52 @@ struct BlockFmhaPipelineQRKSVSTdmSched
                     static_assert(kNWarp == 1);
                     static_assert(std::is_same_v<SaccDataType, float> &&
                                   std::is_same_v<SMPLComputeDataType, float>);
-                    float delta_m0;
-                    float delta_m1;
-                    bool need_rescale_m0 = true;
-                    bool need_rescale_m1 = true;
-                    Schedule::template RunSplitSoftmax<Mode>(
-                        [&]() {
-                            Policy::template RunSplitSoftmaxPart01<Problem>(s_new,
-                                                                            m,
-                                                                            scale_s,
-                                                                            delta_m0,
-                                                                            delta_m1,
-                                                                            need_rescale_m0,
-                                                                            need_rescale_m1);
-                        },
-                        [&]() { s_wait_tensorcnt_barrier<Policy::kVPrefetchTensorCount>(); },
-                        [&](auto ordinal) {
-                            const float scale_m0 = Mode::kEarlyOutputRescale
-                                                       ? SplitSoftmax::Exp2(delta_m0)
-                                                       : pv_output_scale_m0;
-                            const float scale_m1 = Mode::kEarlyOutputRescale
-                                                       ? SplitSoftmax::Exp2(delta_m1)
-                                                       : pv_output_scale_m1;
-                            Policy::template RescaleOutputFragmentWithSkip<
-                                decltype(ordinal)::value>(
-                                o_acc, scale_m0, scale_m1, need_rescale_m0, need_rescale_m1);
-                        },
-                        [&](auto) {
-                            Policy::template RunSplitSoftmaxPart2AndGetScale<Problem, true>(
-                                s_new,
-                                m,
-                                l,
-                                scale_s,
-                                delta_m0,
-                                delta_m1,
-                                pv_output_scale_m0,
-                                pv_output_scale_m1);
-                        });
+                    if constexpr(kReferenceFreeSoftmax)
+                    {
+                        Policy::template RunReferenceFreeSoftmax<Mode::kDeferTensorReady &&
+                                                                 !Mode::kFuseNextKBarrier>(s_new,
+                                                                                           l);
+                    }
+                    else
+                    {
+                        float delta_m0;
+                        float delta_m1;
+                        bool need_rescale_m0 = true;
+                        bool need_rescale_m1 = true;
+                        Schedule::template RunSplitSoftmax<Mode>(
+                            [&]() {
+                                Policy::template RunSplitSoftmaxPart01<Problem>(s_new,
+                                                                                m,
+                                                                                scale_s,
+                                                                                delta_m0,
+                                                                                delta_m1,
+                                                                                need_rescale_m0,
+                                                                                need_rescale_m1);
+                            },
+                            [&]() { s_wait_tensorcnt_barrier<Policy::kVPrefetchTensorCount>(); },
+                            [&](auto ordinal) {
+                                const float scale_m0 = Mode::kEarlyOutputRescale
+                                                           ? SplitSoftmax::Exp2(delta_m0)
+                                                           : pv_output_scale_m0;
+                                const float scale_m1 = Mode::kEarlyOutputRescale
+                                                           ? SplitSoftmax::Exp2(delta_m1)
+                                                           : pv_output_scale_m1;
+                                Policy::template RescaleOutputFragmentWithSkip<
+                                    decltype(ordinal)::value>(
+                                    o_acc, scale_m0, scale_m1, need_rescale_m0, need_rescale_m1);
+                            },
+                            [&](auto) {
+                                Policy::template RunSplitSoftmaxPart2AndGetScale<Problem, true>(
+                                    s_new,
+                                    m,
+                                    l,
+                                    scale_s,
+                                    delta_m0,
+                                    delta_m1,
+                                    pv_output_scale_m0,
+                                    pv_output_scale_m1);
+                            });
+                    }
                     return MakePForGemm1<decltype(gemm_1)>(s_new);
                 }();
                 return p_tile;
@@ -1251,7 +1269,7 @@ struct BlockFmhaPipelineQRKSVSTdmSched
                     }
                     else
                     {
-                        const float real_log2   = m[i_idx] * scale_s;
+                        const float real_log2   = kReferenceFreeSoftmax ? 0.f : m[i_idx] * scale_s;
                         const float merged_max  = max(real_log2, sink_log2);
                         const float real_weight = SplitSoftmax::Exp2(real_log2 - merged_max);
                         const float sink_weight = SplitSoftmax::Exp2(sink_log2 - merged_max);
@@ -1476,7 +1494,9 @@ struct BlockFmhaPipelineQRKSVSTdmSched
         }
         s_wait_tensorcnt_barrier<0>();
 
-        const auto q_tile = load_tile(q_lds_read_window);
+        auto q_tile = load_tile(q_lds_read_window);
+        if constexpr(kReferenceFreeSoftmax)
+            Policy::PrescaleQ(q_tile, scale_s);
         auto initial_k_su_window =
             make_tile_window(k_lds_read_view,
                              make_tuple(number<Geometry::kQkSuColumns>{}, number<kQKHeaddim>{}),
@@ -1608,16 +1628,23 @@ struct BlockFmhaPipelineQRKSVSTdmSched
             [[maybe_unused]] float pv_scale_m0 = 1.0f;
             [[maybe_unused]] float pv_scale_m1 = 1.0f;
 
-            Policy::template RunSplitSoftmaxPart01<Problem>(
-                s_new, m, scale_s, delta_m0, delta_m1, need_rescale_m0, need_rescale_m1);
-            const float scale_m0 = SplitSoftmax::Exp2(delta_m0);
-            const float scale_m1 = SplitSoftmax::Exp2(delta_m1);
-            static_for<0, Policy::OutputFragments::kNumFragments, 1>{}([&](auto ordinal) {
-                Policy::template RescaleOutputFragmentWithSkip<decltype(ordinal)::value>(
-                    o_acc, scale_m0, scale_m1, need_rescale_m0, need_rescale_m1);
-            });
-            Policy::template RunSplitSoftmaxPart2AndGetScale<Problem, true>(
-                s_new, m, l, scale_s, delta_m0, delta_m1, pv_scale_m0, pv_scale_m1);
+            if constexpr(kReferenceFreeSoftmax)
+            {
+                Policy::template RunReferenceFreeSoftmax<false>(s_new, l);
+            }
+            else
+            {
+                Policy::template RunSplitSoftmaxPart01<Problem>(
+                    s_new, m, scale_s, delta_m0, delta_m1, need_rescale_m0, need_rescale_m1);
+                const float scale_m0 = SplitSoftmax::Exp2(delta_m0);
+                const float scale_m1 = SplitSoftmax::Exp2(delta_m1);
+                static_for<0, Policy::OutputFragments::kNumFragments, 1>{}([&](auto ordinal) {
+                    Policy::template RescaleOutputFragmentWithSkip<decltype(ordinal)::value>(
+                        o_acc, scale_m0, scale_m1, need_rescale_m0, need_rescale_m1);
+                });
+                Policy::template RunSplitSoftmaxPart2AndGetScale<Problem, true>(
+                    s_new, m, l, scale_s, delta_m0, delta_m1, pv_scale_m0, pv_scale_m1);
+            }
 
             auto p_out = MakePForGemm1<decltype(gemm_1)>(s_new);
             // Materialize m and l alongside p_out before the scheduling fence so the HI wave's

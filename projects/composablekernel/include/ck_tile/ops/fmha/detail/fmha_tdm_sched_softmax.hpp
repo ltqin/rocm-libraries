@@ -245,7 +245,25 @@ struct FmhaTdmSchedSplitSoftmaxFor
             Mapping::template StorePair<Msb, b + 2>(score, exp_pairs[number<b + 2>{}]);
             Mapping::template StorePair<Msb, b + 3>(score, exp_pairs[number<b + 3>{}]);
         });
+        return SumExpPairs(exp_pairs);
+    }
 
+    // exp2 of one row group of scores that are already in log2 units, without a row maximum.
+    template <index_t Msb, typename ScoreTensor>
+    CK_TILE_DEVICE static float RunExponentPart2LocalSum(ScoreTensor& score)
+    {
+        static_assert(Msb >= 0 && Msb < Mapping::kNumMsb);
+        array<Pair, Mapping::kPairsPerMsb> exp_pairs{};
+        static_for<0, Mapping::kPairsPerMsb, 1>{}([&](auto pair) {
+            const Pair s    = Mapping::template LoadPair<Msb, decltype(pair)::value>(score);
+            exp_pairs(pair) = Pair{Exp2(s[0]), Exp2(s[1])};
+            Mapping::template StorePair<Msb, decltype(pair)::value>(score, exp_pairs[pair]);
+        });
+        return SumExpPairs(exp_pairs);
+    }
+
+    CK_TILE_DEVICE static float SumExpPairs(const array<Pair, Mapping::kPairsPerMsb>& exp_pairs)
+    {
         array<Pair, Mapping::kPairsPerMsb / 2> sum_l0{};
         static_for<0, Mapping::kPairsPerMsb / 2, 1>{}(
             [&](auto i) { sum_l0(i) = AddPair(exp_pairs[2 * i], exp_pairs[2 * i + 1]); });

@@ -136,6 +136,9 @@ struct BlockFmhaPipelineQRKSVSTdmSchedPolicy : BlockFmhaPipelineQRKSVSTdmDefault
     static constexpr bool kLeadFirstLoad      = Geometry::kHeadDimQK == 128;
     static constexpr bool kTrackRescaleSkip =
         Geometry::kHeadDimQK == 128 && (Geometry::kM == 128 || Geometry::kM == 256);
+    static constexpr bool kReferenceFreeSoftmax = CK_TILE_FMHA_TDM_SCHED_REFERENCE_FREE_SOFTMAX &&
+                                                  Geometry::kHeadDimQK == 128 &&
+                                                  (Geometry::kM == 128 || Geometry::kM == 256);
     static constexpr index_t kKPrefetchTensorCount = Tuning::kKWait;
     static constexpr index_t kVPrefetchTensorCount = Tuning::kVWait;
     static constexpr bool kPrefetchTailDrain       = Tuning::kTailDrain;
@@ -1281,6 +1284,35 @@ struct BlockFmhaPipelineQRKSVSTdmSchedPolicy : BlockFmhaPipelineQRKSVSTdmDefault
             output_scale_m0 = Softmax::Exp2(delta_m0);
             output_scale_m1 = Softmax::Exp2(delta_m1);
         }
+    }
+
+    // Folds the softmax scale into Q so QK already yields scores in log2 units.
+    template <typename QTile>
+    CK_TILE_DEVICE static void PrescaleQ(QTile& q_tile, float log2e_scale)
+    {
+        tile_elementwise_inout(
+            [&](auto& x) {
+                x = type_convert<remove_cvref_t<decltype(x)>>(type_convert<float>(x) * log2e_scale);
+            },
+            q_tile);
+    }
+
+    // Reference-free softmax: P = exp2(score) and row_sum += sum(P), with no row maximum and
+    // hence no rescale of the output accumulator. Requires PrescaleQ. WaitVPrefetch keeps the
+    // V prefetch barrier between the two row groups.
+    template <bool WaitVPrefetch, typename ScoreTensor, typename RowTensor>
+    CK_TILE_DEVICE static void RunReferenceFreeSoftmax(ScoreTensor& score, RowTensor& row_sum)
+    {
+        static_assert(Geometry::kQkMIter == 2);
+        const float sum_m0 = ScoreSoftmax::template RunExponentPart2LocalSum<0>(score);
+        const float sum_m1 = ScoreSoftmax::template RunExponentPart2LocalSum<1>(score);
+        if constexpr(WaitVPrefetch)
+            s_wait_tensorcnt_barrier<kVPrefetchTensorCount>();
+        const float sum_m2 = ScoreSoftmax::template RunExponentPart2LocalSum<2>(score);
+        const float sum_m3 = ScoreSoftmax::template RunExponentPart2LocalSum<3>(score);
+        // The cross-lane half of each row sum is added in FinalizeRowSum.
+        row_sum.get_thread_buffer()[number<0>{}] += sum_m0 + sum_m1;
+        row_sum.get_thread_buffer()[number<1>{}] += sum_m2 + sum_m3;
     }
 
     template <typename RowTensor>
