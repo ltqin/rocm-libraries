@@ -152,12 +152,9 @@ struct BlockFmhaPipelineQRKSVSTdmSched
     static constexpr float kInvLog2e         = detail::kFmhaTdmInvLog2e;
     static constexpr bool kIsPagedKV         = ProblemView::kIsPagedKV;
     // The row reference of the reference-free softmax is 0, which the LSE and the sink-token
-    // paths do not model; fp16 lacks the exponent range for unnormalized P. The unmasked M256
-    // loop is excluded: without the output rescale its accumulators stay live across the whole
-    // loop and the register allocator spills them.
-    static constexpr bool kReferenceFreeSoftmax =
-        Policy::kReferenceFreeSoftmax && !kStoreLSE && !kHasSink &&
-        std::is_same_v<QDataType, bf16_t> && (Policy::Geometry::kM != 256 || FmhaMask::IsMasking);
+    // paths do not model; fp16 lacks the exponent range for unnormalized P.
+    static constexpr bool kReferenceFreeSoftmax = Policy::kReferenceFreeSoftmax && !kStoreLSE &&
+                                                  !kHasSink && std::is_same_v<QDataType, bf16_t>;
 
     static_assert(CK_TILE_FMHA_FWD_FAST_EXP2,
                   "qr_tdm_sched: every softmax site calls exp2, so log2(e) must be folded into "
@@ -1630,6 +1627,15 @@ struct BlockFmhaPipelineQRKSVSTdmSched
 
             if constexpr(kReferenceFreeSoftmax)
             {
+                // Row sums are never negative, so this rescale never runs. It is kept as a
+                // conditional write to o_acc: without one the accumulators are live across the
+                // whole loop and the register allocator spills them.
+                const float l0 = l.get_thread_buffer()[number<0>{}];
+                const float l1 = l.get_thread_buffer()[number<1>{}];
+                static_for<0, Policy::OutputFragments::kNumFragments, 1>{}([&](auto ordinal) {
+                    Policy::template RescaleOutputFragmentWithSkip<decltype(ordinal)::value>(
+                        o_acc, l0, l1, l0 < 0.0f, l1 < 0.0f);
+                });
                 Policy::template RunReferenceFreeSoftmax<false>(s_new, l);
             }
             else
