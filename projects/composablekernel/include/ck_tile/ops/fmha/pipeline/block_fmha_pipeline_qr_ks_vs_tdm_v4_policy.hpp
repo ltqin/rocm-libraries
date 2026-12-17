@@ -43,6 +43,10 @@ struct BlockFmhaPipelineQRKSVSTdmV4Policy
 #endif
     }
 
+    // Stays in single precision: the double division of the base policy is emulated on the
+    // device and its cost is paid once per workgroup, which short sequences do not amortize.
+    CK_TILE_DEVICE static float Log2ToNatural(float x) { return x * log2e_rcp_v<float>; }
+
     // Forms every read base of the iteration here, next to the iteration's first barrier, and
     // keeps them opaque. A base formed between WMMAs mixes VALU classes there, with the cost
     // described at PinP.

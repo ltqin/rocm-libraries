@@ -1034,11 +1034,12 @@ struct BlockFmhaPipelineQRKSVSTdmSched
                     if constexpr(BiasEnum == BlockAttentionBiasEnum::ELEMENTWISE_BIAS ||
                                  BiasEnum == BlockAttentionBiasEnum::ALIBI)
                     {
-                        lse_acc(i_idx) = m_[i_idx] / C_LOG2E + log(l_[i_idx]);
+                        lse_acc(i_idx) = Policy::Log2ToNatural(m_[i_idx]) + log(l_[i_idx]);
                     }
                     else
                     {
-                        lse_acc(i_idx) = m_[i_idx] * scale_s / C_LOG2E + log(l_[i_idx]);
+                        lse_acc(i_idx) =
+                            Policy::Log2ToNatural(m_[i_idx] * scale_s) + log(l_[i_idx]);
                     }
                 });
 

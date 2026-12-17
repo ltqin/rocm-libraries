@@ -75,6 +75,9 @@ struct BlockFmhaPipelineQRKSVSTdmSchedPolicy : BlockFmhaPipelineQRKSVSTdmDefault
     {
     }
 
+    // Converts the row maximum, kept in log2 units, to the natural-log units of the LSE.
+    CK_TILE_DEVICE static auto Log2ToNatural(float x) { return x / C_LOG2E; }
+
     struct PreparedLdsReadContext
     {
         FmhaTdmPreparedKRead::Address qk_stage0{};
