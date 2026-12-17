@@ -373,6 +373,24 @@ struct FmhaTdmSchedSequentialTileSchedule
         ops.Advance();
     }
 
+    // Run split at the softmax, for a loop that is entered after the first QK.
+    template <typename Ops>
+    CK_TILE_HOST_DEVICE static constexpr void RunHead(Ops& ops)
+    {
+        ops.Begin();
+        ops.Qk();
+        ops.Score();
+    }
+
+    template <typename Ops>
+    CK_TILE_HOST_DEVICE static constexpr void RunTail(Ops& ops)
+    {
+        auto p_tile = ops.Softmax();
+        ops.NextK();
+        ops.Pv(p_tile);
+        ops.Advance();
+    }
+
     template <typename Mode, index_t Stage, typename ReadEmitter>
     CK_TILE_HOST_DEVICE static constexpr void RunQkReadPrelude(ReadEmitter&& emit_read)
     {

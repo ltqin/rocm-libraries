@@ -156,9 +156,8 @@ struct BlockFmhaPipelineQRKSVSTdmSched
     static constexpr bool kReferenceFreeSoftmax = Policy::kReferenceFreeSoftmax && !kStoreLSE &&
                                                   !kHasSink && std::is_same_v<QDataType, bf16_t> &&
                                                   std::is_same_v<PDataType, bf16_t>;
-    // The reference-free softmax has no branch, so the back-edge of the M128 loop would sit
-    // between PV and QK, where the matrix unit of the SIMD has no other user. Entering the
-    // loop after the first QK moves the back-edge in front of the softmax.
+    // Entering the 4-wave loop after the first QK puts its back-edge in front of the softmax
+    // rather than between PV and QK, where the matrix unit of the SIMD has no other user.
     static constexpr bool kRotateMainloop = kReferenceFreeSoftmax;
 
     static_assert(CK_TILE_FMHA_FWD_FAST_EXP2,
@@ -1222,16 +1221,11 @@ struct BlockFmhaPipelineQRKSVSTdmSched
             // part 0: QK and score of this tile; part 1: softmax and PV; part 2: all of it.
             if constexpr(decltype(part)::value == 0)
             {
-                tile_ops.Begin();
-                tile_ops.Qk();
-                tile_ops.Score();
+                Schedule::RunHead(tile_ops);
             }
             else if constexpr(decltype(part)::value == 1)
             {
-                auto p_tile = tile_ops.Softmax();
-                tile_ops.NextK();
-                tile_ops.Pv(p_tile);
-                tile_ops.Advance();
+                Schedule::RunTail(tile_ops);
             }
             else
             {
@@ -1679,9 +1673,9 @@ struct BlockFmhaPipelineQRKSVSTdmSched
 
             if constexpr(kReferenceFreeSoftmax)
             {
-                // Row sums are never negative, so this rescale never runs. It is kept as a
-                // conditional write to o_acc: without one the accumulators are live across the
-                // whole loop and the register allocator spills them.
+                // Row sums are never negative, so this rescale never runs. It keeps o_acc
+                // conditionally written inside the loop, which lets the register allocator
+                // split the accumulator live ranges.
                 static_assert(Policy::kTrackRescaleSkip, "the rescale below must be conditional");
                 const float l0 = l.get_thread_buffer()[number<0>{}];
                 const float l1 = l.get_thread_buffer()[number<1>{}];

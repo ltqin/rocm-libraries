@@ -326,6 +326,42 @@ __global__ void RunSplitSoftmaxTwoTiles(const float* input, float* output)
     }
 }
 
+// Two K tiles through the softmax without a row maximum; the second tile is fully masked when
+// MaskSecondTile is set. Output per lane: row sums, then the P values of both tiles.
+template <typename Config>
+__global__ void RunReferenceFreeSoftmaxTwoTiles(const float* input, float* output)
+{
+    using Mapping               = typename Config::Mapping;
+    using Policy                = typename Config::Policy;
+    constexpr auto kStateOffset = kTwoTileCount * Mapping::kThreadBufferSize;
+    const auto* lane_input      = input + threadIdx.x * (kStateOffset + 3);
+    auto* lane_output           = output + threadIdx.x * (2 + kStateOffset);
+    auto row_sum                = typename Config::RowTile{};
+    ck_tile::static_for<0, Config::kNumRows, 1>{}([&](auto r) {
+        // Each lane-half starts with half of the initial row sum so FinalizeRowSum reconstructs it.
+        row_sum.get_thread_buffer()[r] = 0.5f * lane_input[kStateOffset + r];
+    });
+
+    ck_tile::static_for<0, kTwoTileCount, 1>{}([&](auto tile) {
+        auto score = typename Config::ScoreTile{};
+        for(ck_tile::index_t i = 0; i < Mapping::kThreadBufferSize; ++i)
+        {
+            score.get_thread_buffer()[i] = lane_input[tile * Mapping::kThreadBufferSize + i];
+        }
+        Policy::template RunReferenceFreeSoftmax<false>(
+            score, row_sum, lane_input[kStateOffset + 2]);
+        for(ck_tile::index_t i = 0; i < Mapping::kThreadBufferSize; ++i)
+        {
+            lane_output[2 + tile * Mapping::kThreadBufferSize + i] = score.get_thread_buffer()[i];
+        }
+    });
+    Policy::FinalizeRowSum(row_sum);
+
+    lane_output[1] = 0.0f;
+    ck_tile::static_for<0, Config::kNumRows, 1>{}(
+        [&](auto r) { lane_output[r] = row_sum.get_thread_buffer()[r]; });
+}
+
 void CheckHip(hipError_t status, const char* operation)
 {
     if(status != hipSuccess)
@@ -677,6 +713,103 @@ bool RunTwoTileCase()
     return valid;
 }
 
+template <typename Config, bool MaskSecondTile>
+bool RunReferenceFreeCase()
+{
+    using Mapping                = typename Config::Mapping;
+    constexpr auto kStateOffset  = kTwoTileCount * Mapping::kThreadBufferSize;
+    constexpr auto kInputStride  = kStateOffset + 3;
+    constexpr auto kOutputStride = 2 + kStateOffset;
+    constexpr float scale        = 0.125f;
+    std::vector<float> input(kThreads * kInputStride);
+    std::vector<float> output(kThreads * kOutputStride);
+
+    for(ck_tile::index_t thread = 0; thread < kThreads; ++thread)
+    {
+        auto* lane_input = input.data() + thread * kInputStride;
+        const auto lane  = thread % 32;
+        for(ck_tile::index_t tile = 0; tile < kTwoTileCount; ++tile)
+        {
+            for(ck_tile::index_t offset = 0; offset < Mapping::kThreadBufferSize; ++offset)
+            {
+                const auto coordinate = Mapping::DecodeThreadBufferOffset(offset);
+                const auto scalar     = coordinate.pair * 2 + coordinate.element;
+                // Signed scores spread over several octaves of P, with one masked column.
+                const float value = 40.0f * ScoreValue(lane, coordinate.msb, scalar) + 150.0f +
+                                    3.0f * static_cast<float>(tile);
+                const bool masked = (tile == 1 && MaskSecondTile) || scalar == 5;
+                lane_input[tile * Mapping::kThreadBufferSize + offset] =
+                    masked ? -std::numeric_limits<float>::infinity() : value;
+            }
+        }
+        lane_input[kStateOffset + 0] = 0.75f;
+        lane_input[kStateOffset + 1] = 1.25f;
+        lane_input[kStateOffset + 2] = scale;
+    }
+
+    float* device_input  = nullptr;
+    float* device_output = nullptr;
+    CheckHip(hipMalloc(&device_input, input.size() * sizeof(float)), "hipMalloc input");
+    CheckHip(hipMalloc(&device_output, output.size() * sizeof(float)), "hipMalloc output");
+    CheckHip(
+        hipMemcpy(device_input, input.data(), input.size() * sizeof(float), hipMemcpyHostToDevice),
+        "hipMemcpy input");
+    hipLaunchKernelGGL((RunReferenceFreeSoftmaxTwoTiles<Config>),
+                       dim3(1),
+                       dim3(kThreads),
+                       0,
+                       0,
+                       device_input,
+                       device_output);
+    CheckHip(hipGetLastError(), "reference-free softmax launch");
+    CheckHip(hipDeviceSynchronize(), "reference-free softmax synchronize");
+    CheckHip(
+        hipMemcpy(
+            output.data(), device_output, output.size() * sizeof(float), hipMemcpyDeviceToHost),
+        "hipMemcpy output");
+    CheckHip(hipFree(device_input), "hipFree input");
+    CheckHip(hipFree(device_output), "hipFree output");
+
+    bool valid = true;
+    for(ck_tile::index_t thread = 0; thread < kThreads; ++thread)
+    {
+        const auto lane      = thread % 32;
+        const auto peer      = (thread / 32) * 32 + (lane ^ 16);
+        const auto* lane_in  = input.data() + thread * kInputStride;
+        const auto* lane_out = output.data() + thread * kOutputStride;
+        const auto* peer_out = output.data() + peer * kOutputStride;
+
+        for(ck_tile::index_t row = 0; row < Config::kNumRows; ++row)
+        {
+            // The row sum adds the P values of both lane halves.
+            float expected_sum = lane_in[kStateOffset + row];
+            for(ck_tile::index_t tile = 0; tile < kTwoTileCount; ++tile)
+            {
+                for(ck_tile::index_t msb = row * 2; msb < row * 2 + 2; ++msb)
+                {
+                    for(ck_tile::index_t pair = 0; pair < Mapping::kPairsPerMsb; ++pair)
+                    {
+                        for(ck_tile::index_t element = 0; element < 2; ++element)
+                        {
+                            const auto offset = tile * Mapping::kThreadBufferSize +
+                                                Mapping::GetThreadBufferOffset(msb, pair, element);
+                            const float exact  = std::exp2(lane_in[offset] * scale);
+                            const float actual = lane_out[2 + offset];
+                            valid &= Near(actual, exact);
+                            expected_sum += actual + peer_out[2 + offset];
+                        }
+                    }
+                }
+            }
+            valid &= Near(lane_out[row], expected_sum);
+        }
+    }
+
+    std::cout << (MaskSecondTile ? "reference_free_masked_tile" : "reference_free_dense") << ": "
+              << (valid ? "pass" : "fail") << '\n';
+    return valid;
+}
+
 } // namespace
 
 using QrTdmSchedSoftmax = ck_tile::test::Gfx125FmhaTest;
@@ -744,4 +877,19 @@ TYPED_TEST(QrTdmSchedSoftmaxGeometry, FullyMaskedOnlineState)
 {
     EXPECT_TRUE((RunCase<true, TypeParam>()));
     EXPECT_TRUE((RunTwoTileCase<true, TypeParam>()));
+}
+
+template <typename Config>
+class QrTdmSchedReferenceFreeSoftmax : public ck_tile::test::Gfx125FmhaTest
+{
+};
+
+using ReferenceFreeSoftmaxConfigs =
+    ::testing::Types<Bf16D128N128, Bf16D64N64, Bf16D128M64N128, Bf16D128M64N256, Bf16D64M64N256>;
+TYPED_TEST_SUITE(QrTdmSchedReferenceFreeSoftmax, ReferenceFreeSoftmaxConfigs);
+
+TYPED_TEST(QrTdmSchedReferenceFreeSoftmax, RowSumMatchesWeights)
+{
+    EXPECT_TRUE((RunReferenceFreeCase<TypeParam, false>()));
+    EXPECT_TRUE((RunReferenceFreeCase<TypeParam, true>()));
 }

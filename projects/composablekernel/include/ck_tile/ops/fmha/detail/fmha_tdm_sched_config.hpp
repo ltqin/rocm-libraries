@@ -10,10 +10,12 @@
 #include "ck_tile/ops/gemm/warp/warp_gemm_attribute_wmma_impl_16bit_traits.hpp"
 #include "ck_tile/ops/gemm/warp/warp_gemm_attribute_wmma_impl_8bit_traits.hpp"
 
-// Opt-in: bf16 D64 and D128 instances without LSE or sink tokens run the softmax without a row
-// maximum. Only correct while every scaled logit of a row stays within about +-87 (natural
-// units); outside that range exp2 overflows or the row sum underflows. The largest weight of
-// a row is rounded to bf16 like the others, so outputs carry more rounding noise.
+// Opt-in, to be set for every translation unit: bf16 D64 and D128 instances without LSE or sink
+// tokens run the softmax without a row maximum. Only correct while every scaled logit of a
+// row, and a runtime sink logit, stays within about +-87 (natural units): above that exp2
+// overflows, below it the row sum underflows and the row comes out as zero or NaN. The
+// largest weight of a row is rounded to bf16 like the others, so a row dominated by a few
+// keys with cancelling values can be off by about max|V| / 256.
 #ifndef CK_TILE_FMHA_TDM_SCHED_REFERENCE_FREE_SOFTMAX
 #define CK_TILE_FMHA_TDM_SCHED_REFERENCE_FREE_SOFTMAX 0
 #endif
