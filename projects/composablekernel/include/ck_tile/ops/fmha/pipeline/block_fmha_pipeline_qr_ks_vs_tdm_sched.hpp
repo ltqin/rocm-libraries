@@ -154,7 +154,8 @@ struct BlockFmhaPipelineQRKSVSTdmSched
     // The row reference of the reference-free softmax is 0, which the LSE and the sink-token
     // paths do not model; fp16 lacks the exponent range for unnormalized P.
     static constexpr bool kReferenceFreeSoftmax = Policy::kReferenceFreeSoftmax && !kStoreLSE &&
-                                                  !kHasSink && std::is_same_v<QDataType, bf16_t>;
+                                                  !kHasSink && std::is_same_v<QDataType, bf16_t> &&
+                                                  std::is_same_v<PDataType, bf16_t>;
     // The reference-free softmax has no branch, so the back-edge of the M128 loop would sit
     // between PV and QK, where the matrix unit of the SIMD has no other user. Entering the
     // loop after the first QK moves the back-edge in front of the softmax.
@@ -1685,6 +1686,7 @@ struct BlockFmhaPipelineQRKSVSTdmSched
                 // Row sums are never negative, so this rescale never runs. It is kept as a
                 // conditional write to o_acc: without one the accumulators are live across the
                 // whole loop and the register allocator spills them.
+                static_assert(Policy::kTrackRescaleSkip, "the rescale below must be conditional");
                 const float l0 = l.get_thread_buffer()[number<0>{}];
                 const float l1 = l.get_thread_buffer()[number<1>{}];
                 static_for<0, Policy::OutputFragments::kNumFragments, 1>{}([&](auto ordinal) {

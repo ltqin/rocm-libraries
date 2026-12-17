@@ -253,6 +253,7 @@ struct FmhaTdmSchedSplitSoftmaxFor
     CK_TILE_DEVICE static float RunExponentPart2LocalSum(ScoreTensor& score)
     {
         static_assert(Msb >= 0 && Msb < Mapping::kNumMsb);
+        static_assert(Mapping::kPairsPerMsb % 4 == 0);
         array<Pair, Mapping::kPairsPerMsb> exp_pairs{};
         static_for<0, Mapping::kPairsPerMsb, 1>{}([&](auto pair) {
             const Pair s    = Mapping::template LoadPair<Msb, decltype(pair)::value>(score);

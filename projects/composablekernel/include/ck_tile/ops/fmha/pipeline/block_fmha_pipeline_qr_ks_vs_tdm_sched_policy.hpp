@@ -1297,10 +1297,9 @@ struct BlockFmhaPipelineQRKSVSTdmSchedPolicy : BlockFmhaPipelineQRKSVSTdmDefault
             q_tile);
     }
 
-    // Reference-free softmax: P = exp2(score) and row_sum += sum(P), with no row maximum and
-    // hence no rescale of the output accumulator. Requires PrescaleQ. WaitVPrefetch keeps the
-    // V prefetch barrier inside the softmax; the cross-lane half of each row sum is added in
-    // FinalizeRowSum.
+    // Reference-free softmax: P = exp2(score), row_sum += sum(P); no row maximum, so the
+    // output accumulator is never rescaled. Requires PrescaleQ. WaitVPrefetch keeps the V
+    // prefetch barrier inside; the cross-lane half of each sum is added in FinalizeRowSum.
     template <bool WaitVPrefetch, typename ScoreTensor, typename RowTensor>
     CK_TILE_DEVICE static void RunReferenceFreeSoftmax(ScoreTensor& score, RowTensor& row_sum)
     {
