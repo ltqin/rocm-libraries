@@ -155,6 +155,10 @@ struct BlockFmhaPipelineQRKSVSTdmSched
     // paths do not model; fp16 lacks the exponent range for unnormalized P.
     static constexpr bool kReferenceFreeSoftmax = Policy::kReferenceFreeSoftmax && !kStoreLSE &&
                                                   !kHasSink && std::is_same_v<QDataType, bf16_t>;
+    // The reference-free softmax has no branch, so the back-edge of the M128 loop would sit
+    // between PV and QK, where the matrix unit of the SIMD has no other user. Entering the
+    // loop after the first QK moves the back-edge in front of the softmax.
+    static constexpr bool kRotateMainloop = kReferenceFreeSoftmax;
 
     static_assert(CK_TILE_FMHA_FWD_FAST_EXP2,
                   "qr_tdm_sched: every softmax site calls exp2, so log2(e) must be folded into "
@@ -822,14 +826,22 @@ struct BlockFmhaPipelineQRKSVSTdmSched
 
         __builtin_amdgcn_sched_barrier(0);
 
+        // Iteration state for kRotateMainloop, which runs one iteration as two mainloop calls.
+        typename Policy::PreparedLdsReadContext rotated_lds_reads{};
+        SaccBlockTileType rotated_s_acc;
+        decltype(load_tile_transpose(v_lds_read_window)) rotated_v_tile;
+
         auto mainloop = [&](KDataType* __restrict__ k_lds_write_ptr,
                             KDataType* __restrict__ k_lds_read_ptr,
                             KDataType* __restrict__ v_lds_write_ptr,
-                            KDataType* __restrict__ v_lds_read_ptr) {
-            typename Policy::PreparedLdsReadContext prepared_lds_reads{};
-            SaccBlockTileType s_acc;
-
-            decltype(load_tile_transpose(v_lds_read_window)) v_tile;
+                            KDataType* __restrict__ v_lds_read_ptr,
+                            auto part) {
+            typename Policy::PreparedLdsReadContext local_lds_reads{};
+            SaccBlockTileType local_s_acc;
+            decltype(load_tile_transpose(v_lds_read_window)) local_v_tile;
+            auto& prepared_lds_reads = kRotateMainloop ? rotated_lds_reads : local_lds_reads;
+            auto& s_acc              = kRotateMainloop ? rotated_s_acc : local_s_acc;
+            auto& v_tile             = kRotateMainloop ? rotated_v_tile : local_v_tile;
             [[maybe_unused]] float pv_output_scale_m0 = 1.0f;
             [[maybe_unused]] float pv_output_scale_m1 = 1.0f;
             v_lds_read_window.set_bottom_tensor_view_data_ptr(v_lds_read_ptr);
@@ -871,7 +883,7 @@ struct BlockFmhaPipelineQRKSVSTdmSched
                 {
                     static_for<0, k1_loops - 1, 1>{}([&](auto i_k1) {
                         move_tile_window(v_lds_read_window, {kK1, 0});
-                        decltype(v_tile) v_tile_switch;
+                        remove_cvref_t<decltype(v_tile)> v_tile_switch;
                         auto p_tile_stage = get_slice_tile(
                             p_tile, sequence<0, i_k1 * kK1>{}, sequence<kM0, (i_k1 + 1) * kK1>{});
                         run_fragment_pv_stage(
@@ -1208,13 +1220,29 @@ struct BlockFmhaPipelineQRKSVSTdmSched
                                                     load_next_k,
                                                     run_pv,
                                                     advance_iteration);
-            Schedule::Run(tile_ops);
+            // part 0: QK and score of this tile; part 1: softmax and PV; part 2: all of it.
+            if constexpr(decltype(part)::value == 0)
+            {
+                tile_ops.Begin();
+                tile_ops.Qk();
+                tile_ops.Score();
+            }
+            else if constexpr(decltype(part)::value == 1)
+            {
+                auto p_tile = tile_ops.Softmax();
+                tile_ops.NextK();
+                tile_ops.Pv(p_tile);
+                tile_ops.Advance();
+            }
+            else
+            {
+                Schedule::Run(tile_ops);
+            }
         }; // mainloop
 
         const index_t num_pipeline_loop = num_total_loop;
         Policy::EnterQkWavePriority();
-        do
-        {
+        auto run_part = [&](auto part) {
             bool is_even_loop    = kUseCountdownLoop ? even_buffer : i_total_loops % 2 == 0;
             auto k_lds_write_ptr = is_even_loop ? static_cast<KDataType* __restrict__>(smem_ptrk0)
                                                 : static_cast<KDataType* __restrict__>(smem_ptrk1);
@@ -1224,17 +1252,44 @@ struct BlockFmhaPipelineQRKSVSTdmSched
                                                 : static_cast<VDataType* __restrict__>(smem_ptrv0);
             auto v_lds_read_ptr  = is_even_loop ? static_cast<VDataType* __restrict__>(smem_ptrv0)
                                                 : static_cast<VDataType* __restrict__>(smem_ptrv1);
-            mainloop(k_lds_write_ptr, k_lds_read_ptr, v_lds_write_ptr, v_lds_read_ptr);
-            if constexpr(kUseCountdownLoop)
+            mainloop(k_lds_write_ptr, k_lds_read_ptr, v_lds_write_ptr, v_lds_read_ptr, part);
+        };
+        if constexpr(kRotateMainloop)
+        {
+            run_part(number<0>{});
+            for(;;)
             {
-                even_buffer = !even_buffer;
-                --remaining_loops;
+                run_part(number<1>{});
+                if constexpr(kUseCountdownLoop)
+                {
+                    even_buffer = !even_buffer;
+                    --remaining_loops;
+                }
+                else
+                {
+                    i_total_loops++;
+                }
+                if(!(kUseCountdownLoop ? remaining_loops > 0 : i_total_loops < num_pipeline_loop))
+                    break;
+                run_part(number<0>{});
             }
-            else
+        }
+        else
+        {
+            do
             {
-                i_total_loops++;
-            }
-        } while(kUseCountdownLoop ? remaining_loops > 0 : i_total_loops < num_pipeline_loop);
+                run_part(number<2>{});
+                if constexpr(kUseCountdownLoop)
+                {
+                    even_buffer = !even_buffer;
+                    --remaining_loops;
+                }
+                else
+                {
+                    i_total_loops++;
+                }
+            } while(kUseCountdownLoop ? remaining_loops > 0 : i_total_loops < num_pipeline_loop);
+        }
         Policy::ExitMainloopWavePriority();
         Policy::FinalizeRowSum(l);
 
