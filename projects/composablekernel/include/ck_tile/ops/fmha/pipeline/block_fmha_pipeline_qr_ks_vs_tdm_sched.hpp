@@ -78,6 +78,11 @@ struct BlockFmhaPipelineQRKSVSTdmSched
     static constexpr bool kHasSink           = Problem::kHasSink;
     static constexpr bool kEnableVirtualSink = EnableVirtualSink_;
     static constexpr auto QScaleEnum         = Problem::QScaleEnum;
+    // See Policy::kReferenceFreeSoftmax. LSE and the sink merge need the row maximum; fp16
+    // cannot hold P without a reference.
+    static constexpr bool kReferenceFreeSoftmax = Policy::kReferenceFreeSoftmax && !kStoreLSE &&
+                                                  !kHasSink && !kEnableVirtualSink &&
+                                                  std::is_same_v<QDataType, bf16_t>;
 
     static_assert(CK_TILE_FMHA_FWD_FAST_EXP2,
                   "qr_tdm_sched: every softmax site calls exp2, so log2(e) must be folded into "
@@ -511,6 +516,8 @@ struct BlockFmhaPipelineQRKSVSTdmSched
             s_wait_tensorcnt_barrier<0>();
         }
         auto q_tile = load_tile(q_lds_read_window);
+        if constexpr(kReferenceFreeSoftmax)
+            Policy::PrescaleQ(q_tile, scale_s);
 
         block_sync_lds<0>();
         // Fixed TDM prologue: current K/V and the first look-ahead K buffer. With
@@ -954,8 +961,11 @@ struct BlockFmhaPipelineQRKSVSTdmSched
                     static_assert(kNWarp == 1);
                     static_assert(std::is_same_v<SaccDataType, float> &&
                                   std::is_same_v<SMPLComputeDataType, float>);
-                    Policy::template RunTileSoftmax<Problem, Mode>(
-                        s_new, m, l, o_acc, scale_s, pv_output_scale_m0, pv_output_scale_m1);
+                    if constexpr(kReferenceFreeSoftmax)
+                        Policy::template RunReferenceFreeTileSoftmax<Problem, Mode>(s_new, l);
+                    else
+                        Policy::template RunTileSoftmax<Problem, Mode>(
+                            s_new, m, l, o_acc, scale_s, pv_output_scale_m0, pv_output_scale_m1);
                     return MakePForGemm1<decltype(gemm_1)>(s_new);
                 }();
                 return p_tile;

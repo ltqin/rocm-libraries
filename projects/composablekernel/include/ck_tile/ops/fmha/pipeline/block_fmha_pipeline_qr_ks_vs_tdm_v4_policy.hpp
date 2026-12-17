@@ -25,6 +25,18 @@ struct BlockFmhaPipelineQRKSVSTdmV4Policy
 
     static constexpr bool kPinPBeforePv              = true;
     static constexpr bool kPrepareLeadFirstTailBases = true;
+    static constexpr bool kReferenceFreeSoftmax      = true;
+
+    // Folds the softmax scale into Q. Q is rounded to its 16-bit type once more, which moves
+    // an exponent by about the rounding step of one input.
+    template <typename QTile>
+    CK_TILE_DEVICE static void PrescaleQ(QTile& q_tile, float log2e_scale)
+    {
+        using QDataType = typename QTile::DataType;
+        tile_elementwise_inout(
+            [&](auto& x) { x = type_convert<QDataType>(type_convert<float>(x) * log2e_scale); },
+            q_tile);
+    }
 
     // Wave priority by loop phase. The waves sharing a SIMD share its matrix unit, so the
     // softmax of one runs beside the WMMAs of the other only while their phases differ. The wave
@@ -125,6 +137,25 @@ struct BlockFmhaPipelineQRKSVSTdmV4Policy
 #else
         return lane_predicate;
 #endif
+    }
+
+    // The scores arrive as exponents (see PrescaleQ), so P is their exp2 and row_sum its
+    // running sum; the row maximum is not formed and the output is never rescaled.
+    template <typename Problem, typename Mode, typename ScoreTensor, typename RowTensor>
+    CK_TILE_DEVICE static void RunReferenceFreeTileSoftmax(ScoreTensor& score, RowTensor& row_sum)
+    {
+        static_assert(Geometry::kQkMIter == 2,
+                      "qr_tdm_v4 softmax is written for the D128 M128 tile");
+        const float sum_m0 = ScoreSoftmax::template RunExponentPart2LocalSum<0>(score);
+        const float sum_m1 = ScoreSoftmax::template RunExponentPart2LocalSum<1>(score);
+        if constexpr(Mode::kDeferTensorReady)
+            s_wait_tensorcnt_barrier<Base::kVPrefetchTensorCount>();
+        const float sum_m2 = ScoreSoftmax::template RunExponentPart2LocalSum<2>(score);
+        const float sum_m3 = ScoreSoftmax::template RunExponentPart2LocalSum<3>(score);
+        row_sum.get_thread_buffer()[number<0>{}] = float{row_sum.get_thread_buffer()[number<0>{}]} +
+                                                   ScoreSoftmax::MergeRowSum(sum_m0, sum_m1);
+        row_sum.get_thread_buffer()[number<1>{}] = float{row_sum.get_thread_buffer()[number<1>{}]} +
+                                                   ScoreSoftmax::MergeRowSum(sum_m2, sum_m3);
     }
 
     // The reference moves, and the output and row_sum are rescaled, only when some row of the

@@ -283,6 +283,12 @@ struct BlockFmhaPipelineQRKSVSTdmSchedPolicy : BlockFmhaPipelineQRKSVSTdmDefault
     // Whether gemm_1's P operand is materialized ahead of the PV stages, by the policy's PinP.
     static constexpr bool kPinPBeforePv = false;
 
+    // Whether instances that store no LSE and have no bias, soft cap or sink run the softmax
+    // without a row reference: the policy's PrescaleQ folds the scale into Q and its
+    // RunReferenceFreeTileSoftmax takes the scores as exponents. Scores outside the float
+    // exponent range (about +-87 as natural logits) then overflow or vanish.
+    static constexpr bool kReferenceFreeSoftmax = false;
+
     // The B (K) slice that RunQkSuWmma<WmmaOrdinal> passes to the warp GEMM. RunQkSuWmma takes its
     // B operand from here, so the keep-alive below holds exactly the slice the WMMA reads.
     template <index_t WmmaOrdinal, typename BlockGemm, typename BBlockTensor>

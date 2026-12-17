@@ -232,6 +232,25 @@ struct FmhaTdmSchedSplitSoftmaxFor
             Mapping::template StorePair<Msb, pair>(score, exp_pairs[pair]);
         });
 
+        return SumExpPairs(exp_pairs);
+    }
+
+    // exp2 of scores that are already exponents, and their lane sum.
+    template <index_t Msb, typename ScoreTensor>
+    CK_TILE_DEVICE static float RunExponentPart2LocalSum(ScoreTensor& score)
+    {
+        static_assert(Msb >= 0 && Msb < Mapping::kNumMsb);
+        array<Pair, Mapping::kPairsPerMsb> exp_pairs{};
+        static_for<0, Mapping::kPairsPerMsb, 1>{}([&](auto pair) {
+            const Pair exponent = Mapping::template LoadPair<Msb, pair>(score);
+            exp_pairs(pair)     = Pair{Exp2(exponent[0]), Exp2(exponent[1])};
+            Mapping::template StorePair<Msb, pair>(score, exp_pairs[pair]);
+        });
+        return SumExpPairs(exp_pairs);
+    }
+
+    CK_TILE_DEVICE static float SumExpPairs(const array<Pair, Mapping::kPairsPerMsb>& exp_pairs)
+    {
         array<Pair, Mapping::kPairsPerMsb / 2> sum_l0{};
         static_for<0, Mapping::kPairsPerMsb / 2, 1>{}(
             [&](auto i) { sum_l0(i) = AddPair(exp_pairs[2 * i], exp_pairs[2 * i + 1]); });
