@@ -157,7 +157,7 @@ struct BlockFmhaPipelineQRKSVSTdmSched
     // loop and the register allocator spills them.
     static constexpr bool kReferenceFreeSoftmax =
         Policy::kReferenceFreeSoftmax && !kStoreLSE && !kHasSink &&
-        std::is_same_v<QDataType, bf16_t> && (Policy::Geometry::kM == 128 || FmhaMask::IsMasking);
+        std::is_same_v<QDataType, bf16_t> && (Policy::Geometry::kM != 256 || FmhaMask::IsMasking);
 
     static_assert(CK_TILE_FMHA_FWD_FAST_EXP2,
                   "qr_tdm_sched: every softmax site calls exp2, so log2(e) must be folded into "

@@ -10,7 +10,7 @@
 #include "ck_tile/ops/gemm/warp/warp_gemm_attribute_wmma_impl_16bit_traits.hpp"
 #include "ck_tile/ops/gemm/warp/warp_gemm_attribute_wmma_impl_8bit_traits.hpp"
 
-// Opt-in: bf16 D128 instances without LSE or sink tokens run the softmax without a row
+// Opt-in: bf16 D64 and D128 instances without LSE or sink tokens run the softmax without a row
 // maximum (P = exp2(score)). Only correct while every scaled logit of a row stays within
 // about +-87 (natural units); outside that range exp2 overflows or the row sum underflows.
 #ifndef CK_TILE_FMHA_TDM_SCHED_REFERENCE_FREE_SOFTMAX
