@@ -787,8 +787,6 @@ struct BlockFmhaPipelineQRKSVSTdmSched
             s_wait_tensorcnt_barrier<0>();
         }
         auto q_tile = load_tile(q_lds_read_window);
-        if constexpr(kReferenceFreeSoftmax)
-            Policy::PrescaleQ(q_tile, scale_s);
 
         block_sync_lds<0>();
         // Fixed TDM prologue: current K/V and the first look-ahead K buffer. With
@@ -1136,8 +1134,8 @@ struct BlockFmhaPipelineQRKSVSTdmSched
                     if constexpr(kReferenceFreeSoftmax)
                     {
                         Policy::template RunReferenceFreeSoftmax<Mode::kDeferTensorReady &&
-                                                                 !Mode::kFuseNextKBarrier>(s_new,
-                                                                                           l);
+                                                                 !Mode::kFuseNextKBarrier>(
+                            s_new, l, scale_s);
                     }
                     else
                     {
@@ -1547,9 +1545,7 @@ struct BlockFmhaPipelineQRKSVSTdmSched
         }
         s_wait_tensorcnt_barrier<0>();
 
-        auto q_tile = load_tile(q_lds_read_window);
-        if constexpr(kReferenceFreeSoftmax)
-            Policy::PrescaleQ(q_tile, scale_s);
+        const auto q_tile = load_tile(q_lds_read_window);
         auto initial_k_su_window =
             make_tile_window(k_lds_read_view,
                              make_tuple(number<Geometry::kQkSuColumns>{}, number<kQKHeaddim>{}),
@@ -1693,7 +1689,7 @@ struct BlockFmhaPipelineQRKSVSTdmSched
                     Policy::template RescaleOutputFragmentWithSkip<decltype(ordinal)::value>(
                         o_acc, l0, l1, l0 < 0.0f, l1 < 0.0f);
                 });
-                Policy::template RunReferenceFreeSoftmax<false>(s_new, l);
+                Policy::template RunReferenceFreeSoftmax<false>(s_new, l, scale_s);
             }
             else
             {
@@ -1713,7 +1709,8 @@ struct BlockFmhaPipelineQRKSVSTdmSched
             // Materialize m and l alongside p_out before the scheduling fence so the HI wave's
             // row-sum reduction cannot sink across the 128-WMMA PV+QK block and keep 64 FP32
             // exp2 temporaries live across mainloop.
-            Policy::MaterializeFragment(m.get_thread_buffer());
+            if constexpr(!kReferenceFreeSoftmax)
+                Policy::MaterializeFragment(m.get_thread_buffer());
             Policy::MaterializeFragment(l.get_thread_buffer());
             Policy::MaterializeFragment(p_out.get_thread_buffer());
             __builtin_amdgcn_sched_barrier(0);

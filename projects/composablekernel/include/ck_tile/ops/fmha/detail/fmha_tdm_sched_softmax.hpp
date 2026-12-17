@@ -248,17 +248,29 @@ struct FmhaTdmSchedSplitSoftmaxFor
         return SumExpPairs(exp_pairs);
     }
 
-    // exp2 of one row group of scores that are already in log2 units, without a row maximum.
+    // exp2(score * log2e_scale) of one row group, without a row maximum.
     template <index_t Msb, typename ScoreTensor>
-    CK_TILE_DEVICE static float RunExponentPart2LocalSum(ScoreTensor& score)
+    CK_TILE_DEVICE static float RunExponentPart2LocalSum(ScoreTensor& score, float log2e_scale)
     {
         static_assert(Msb >= 0 && Msb < Mapping::kNumMsb);
         static_assert(Mapping::kPairsPerMsb % 4 == 0);
         array<Pair, Mapping::kPairsPerMsb> exp_pairs{};
-        static_for<0, Mapping::kPairsPerMsb, 1>{}([&](auto pair) {
-            const Pair s    = Mapping::template LoadPair<Msb, decltype(pair)::value>(score);
-            exp_pairs(pair) = Pair{Exp2(s[0]), Exp2(s[1])};
-            Mapping::template StorePair<Msb, decltype(pair)::value>(score, exp_pairs[pair]);
+        const Pair scale_pair = Broadcast(log2e_scale);
+        // Four pairs per batch, for the reason given in RunPart2LocalSum.
+        static_for<0, Mapping::kPairsPerMsb, 4>{}([&](auto base) {
+            constexpr index_t b = decltype(base)::value;
+            const Pair d0 = MulPair(Mapping::template LoadPair<Msb, b + 0>(score), scale_pair);
+            const Pair d1 = MulPair(Mapping::template LoadPair<Msb, b + 1>(score), scale_pair);
+            const Pair d2 = MulPair(Mapping::template LoadPair<Msb, b + 2>(score), scale_pair);
+            const Pair d3 = MulPair(Mapping::template LoadPair<Msb, b + 3>(score), scale_pair);
+            exp_pairs(number<b + 0>{}) = Pair{Exp2(d0[0]), Exp2(d0[1])};
+            exp_pairs(number<b + 1>{}) = Pair{Exp2(d1[0]), Exp2(d1[1])};
+            exp_pairs(number<b + 2>{}) = Pair{Exp2(d2[0]), Exp2(d2[1])};
+            exp_pairs(number<b + 3>{}) = Pair{Exp2(d3[0]), Exp2(d3[1])};
+            Mapping::template StorePair<Msb, b + 0>(score, exp_pairs[number<b + 0>{}]);
+            Mapping::template StorePair<Msb, b + 1>(score, exp_pairs[number<b + 1>{}]);
+            Mapping::template StorePair<Msb, b + 2>(score, exp_pairs[number<b + 2>{}]);
+            Mapping::template StorePair<Msb, b + 3>(score, exp_pairs[number<b + 3>{}]);
         });
         return SumExpPairs(exp_pairs);
     }
