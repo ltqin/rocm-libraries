@@ -158,7 +158,9 @@ struct BlockFmhaPipelineQRKSVSTdmSched
                                                   std::is_same_v<PDataType, bf16_t>;
     // Entering the 4-wave loop after the first QK puts its back-edge in front of the softmax
     // rather than between PV and QK, where the matrix unit of the SIMD has no other user.
-    static constexpr bool kRotateMainloop = kReferenceFreeSoftmax;
+    // Enabled only where it measured faster.
+    static constexpr bool kRotateMainloop =
+        kReferenceFreeSoftmax && (kQKHeaddim == 128 || (kQKHeaddim == 192 && FmhaMask::IsMasking));
 
     static_assert(CK_TILE_FMHA_FWD_FAST_EXP2,
                   "qr_tdm_sched: every softmax site calls exp2, so log2(e) must be folded into "

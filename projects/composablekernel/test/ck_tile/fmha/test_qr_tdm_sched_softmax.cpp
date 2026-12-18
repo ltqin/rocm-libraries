@@ -884,8 +884,15 @@ class QrTdmSchedReferenceFreeSoftmax : public ck_tile::test::Gfx125FmhaTest
 {
 };
 
-using ReferenceFreeSoftmaxConfigs =
-    ::testing::Types<Bf16D128N128, Bf16D64N64, Bf16D128M64N128, Bf16D128M64N256, Bf16D64M64N256>;
+using ReferenceFreeSoftmaxConfigs = ::testing::Types<Bf16D128N128,
+                                                     Bf16D64N64,
+                                                     Bf16D128M64N128,
+                                                     Bf16D128M64N256,
+                                                     Bf16D64M64N256,
+                                                     Bf16D192N128,
+                                                     Bf16D192N96,
+                                                     Bf16D192N64,
+                                                     Bf16D192M64N64>;
 TYPED_TEST_SUITE(QrTdmSchedReferenceFreeSoftmax, ReferenceFreeSoftmaxConfigs);
 
 TYPED_TEST(QrTdmSchedReferenceFreeSoftmax, RowSumMatchesWeights)
