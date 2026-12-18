@@ -136,10 +136,7 @@ struct BlockFmhaPipelineQRKSVSTdmSchedPolicy : BlockFmhaPipelineQRKSVSTdmDefault
     static constexpr bool kLeadFirstLoad      = Geometry::kHeadDimQK == 128;
     static constexpr bool kTrackRescaleSkip =
         Geometry::kHeadDimQK == 128 && (Geometry::kM == 128 || Geometry::kM == 256);
-    // D192 keeps the row maximum: its 128x128 tile streams the output rescale through PV.
-    static constexpr bool kReferenceFreeSoftmax =
-        CK_TILE_FMHA_TDM_SCHED_REFERENCE_FREE_SOFTMAX &&
-        (Geometry::kHeadDimQK == 64 || Geometry::kHeadDimQK == 128);
+    static constexpr bool kReferenceFreeSoftmax    = CK_TILE_FMHA_TDM_SCHED_REFERENCE_FREE_SOFTMAX;
     static constexpr index_t kKPrefetchTensorCount = Tuning::kKWait;
     static constexpr index_t kVPrefetchTensorCount = Tuning::kVWait;
     static constexpr bool kPrefetchTailDrain       = Tuning::kTailDrain;

@@ -10,7 +10,7 @@
 #include "ck_tile/ops/gemm/warp/warp_gemm_attribute_wmma_impl_16bit_traits.hpp"
 #include "ck_tile/ops/gemm/warp/warp_gemm_attribute_wmma_impl_8bit_traits.hpp"
 
-// Opt-in, to be set for every translation unit: bf16 D64 and D128 instances without LSE or sink
+// Opt-in, to be set for every translation unit: bf16 instances without LSE or sink
 // tokens run the softmax without a row maximum. Only correct while every scaled logit of a
 // row, and a runtime sink logit, stays within about +-87 (natural units): above that exp2
 // overflows, below it the row sum underflows and the row comes out as zero or NaN. The
