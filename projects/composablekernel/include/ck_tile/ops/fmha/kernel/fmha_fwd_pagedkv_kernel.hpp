@@ -64,11 +64,15 @@ struct FmhaFwdPagedKVKernel
         detail::uses_tdm_affine_dram_path_v<FmhaPipeline>;
     static constexpr bool kUsesFixedSegmentedLdsArena =
         detail::uses_fixed_segmented_lds_arena_v<FmhaPipeline>;
-    // O is staged in the K0 LDS slot and copied out with async LDS-to-global stores when the
-    // O layout allows it (see operator()); other layouts use EpiloguePipeline.
-    static constexpr bool kUseAsyncLdsOStore =
-        kUsesTdmAffineDramPath && kUsesFixedSegmentedLdsArena && sizeof(ODataType) == 2;
     static constexpr index_t kAsyncOStoreBytes = 16;
+    // O is staged in the K0 LDS slot and copied out with async LDS-to-global stores when the
+    // O layout allows it (see operator()); other layouts use EpiloguePipeline. The stores go
+    // out in bursts of 8 per lane, which the M64 / V64 tile does not fill.
+    static constexpr bool kUseAsyncLdsOStore =
+        kUsesTdmAffineDramPath && kUsesFixedSegmentedLdsArena && sizeof(ODataType) == 2 &&
+        FmhaPipeline::kM0 * FmhaPipeline::kN1 * sizeof(ODataType) %
+                (FmhaPipeline::kBlockSize * kAsyncOStoreBytes * 8) ==
+            0;
 
     using AttentionVariant = ck_tile::remove_cvref_t<typename FmhaPipeline::AttentionVariant>;
     using FmhaMask         = ck_tile::remove_cvref_t<typename FmhaPipeline::FmhaMask>;

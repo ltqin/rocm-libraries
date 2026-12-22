@@ -3467,12 +3467,44 @@ class TestGfx125PagedKVTdmSchedGateCodegen(unittest.TestCase):
         self.assertEqual(branch_count, len(sched_kernels))
         self.assertEqual(gate_count, branch_count)
 
-        # d64 / d128, fp16 / bf16, batch / group, with and without a mask; d64 also has
-        # sink instances.
+        # Per tile: fp16 / bf16, batch / group, with and without a mask; d64 also has sink
+        # instances.
         self.assertEqual(
-            Counter((k.F_hdim, k.F_pipeline.F_sink) for k in sched_kernels),
-            {(64, "f"): 8, (64, "t"): 8, (128, "f"): 8},
+            Counter(
+                (k.F_hdim, k.F_tile.F_bm0, k.F_tile.F_bn0, k.F_pipeline.F_sink)
+                for k in sched_kernels
+            ),
+            {
+                (64, 64, 256, "f"): 8,
+                (64, 64, 256, "t"): 8,
+                (64, 64, 128, "f"): 8,
+                (64, 64, 128, "t"): 8,
+                (64, 128, 128, "f"): 8,
+                (64, 128, 128, "t"): 8,
+                (128, 128, 128, "f"): 8,
+            },
         )
+
+        # Tiles are tried widest N first; only the last one of a head dim is unconditional,
+        # and every other branch carries its tile's constraint.
+        for hdim, tiles in (
+            (64, [(64, 256), (64, 128), (128, 128)]),
+            (128, [(128, 128)]),
+        ):
+            chain = [k.F_tile for k in sched_kernels if k.F_hdim == hdim]
+            for i in range(0, len(chain), len(tiles)):
+                group = chain[i : i + len(tiles)]
+                self.assertEqual([(t.F_bm0, t.F_bn0) for t in group], tiles)
+                self.assertTrue(
+                    all(t.F_constraint.bool_expr is not None for t in group[:-1])
+                )
+                self.assertIsNone(group[-1].F_constraint.bool_expr)
+        for constraint, count in Counter(
+            str(k.F_tile.F_constraint)
+            for k in sched_kernels
+            if k.F_tile.F_constraint.bool_expr is not None
+        ).items():
+            self.assertEqual(api.count(f" && ({constraint})) {{"), count, constraint)
 
         # The first matching branch wins, so within one (hdim, dtype, mode) chain a
         # generic branch ahead of a tdm_sched one would take its requests.

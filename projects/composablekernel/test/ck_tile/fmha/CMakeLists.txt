@@ -482,15 +482,19 @@ if(SUPPORTED_GPU_TARGETS MATCHES "gfx125")
 
     # Built like the generated qr_pagedkv_tdm_sched blobs (expert scheduling mode, denormal
     # flush), which the default gfx125x build does not compile.
-    foreach(head_dim IN ITEMS 64 128)
+    foreach(geometry IN ITEMS d64_m64 d64_m128 d128_m128)
+        string(REGEX MATCH "^d([0-9]+)_m([0-9]+)$" _ ${geometry})
+        set(head_dim ${CMAKE_MATCH_1})
+        set(tile_m ${CMAKE_MATCH_2})
         foreach(dtype IN ITEMS bf16 fp16)
-            set(target test_ck_tile_fmha_qr_tdm_sched_paged_d${head_dim}_${dtype})
+            set(target test_ck_tile_fmha_qr_tdm_sched_paged_${geometry}_${dtype})
             add_qr_tdm_sched_gtest(${target} test_qr_tdm_sched_paged.cpp)
             if(TARGET ${target})
                 # Same edge as test_ck_tile_fmha_tdm_page_tracker above.
                 add_dependencies(${TEST_NAME} ${target})
                 target_compile_definitions(${target} PRIVATE
-                    CK_TILE_FMHA_QR_TDM_SCHED_PAGED_TEST_HEAD_DIM=${head_dim})
+                    CK_TILE_FMHA_QR_TDM_SCHED_PAGED_TEST_HEAD_DIM=${head_dim}
+                    CK_TILE_FMHA_QR_TDM_SCHED_PAGED_TEST_TILE_M=${tile_m})
                 target_compile_options(${target} PRIVATE -Wno-float-equal
                     "SHELL:-mllvm -amdgpu-expert-scheduling-mode"
                     "SHELL:-mllvm -structurizecfg-skip-uniform-regions"
