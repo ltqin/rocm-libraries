@@ -457,36 +457,50 @@ class _CompiledDispatcher:
         return [int(value) for value in result.stdout.split()]
 
 
-def _check_sched_m64_twins(test, kernels):
-    """Check the group-mode M64 scheduled tiles of D64, D128, and D192 and return them.
+def _not_batch_sched_m64(trait):
+    """Trait filter for tests of the M128 tile boundaries in batch mode: their small grids leave
+    CUs idle, where the M64 tiles come first. test_batch_m64_grid_rule covers those."""
+    return not (
+        trait.pipeline_tag == "qr_tdm_sched"
+        and trait.mode == "batch"
+        and trait.bm0 == 64
+    )
 
-    They are emitted in group mode only, one for each matching group-mode M128 scheduled trait with
-    the same pipeline traits (plus M64xN256 on non-generic-window D128 traits).
+
+def _check_sched_m64_twins(test, kernels):
+    """Check the M64 scheduled tiles of D64, D128, and D192 and return them.
+
+    There is one for each matching M128 scheduled trait with the same mode and pipeline traits
+    (plus M64xN256 on non-generic-window D64 / D128 traits).
     """
     sched = [k for k in kernels if k.F_pipeline.tag == "qr_tdm_sched"]
     m64 = [k for k in sched if k.F_tile.F_bm0 == 64]
     for kernel in m64:
-        test.assertEqual(kernel.F_mode, "group", kernel.filename)
         test.assertIn(kernel.F_hdim, (64, 128, 192), kernel.filename)
         expected_bn0 = (64, 128) if kernel.F_hdim == 192 else (128, 256)
         test.assertIn(kernel.F_tile.F_bn0, expected_bn0, kernel.filename)
         is_wide_m64 = (kernel.F_hdim in (64, 128) and kernel.F_tile.F_bn0 == 256) or (
             kernel.F_hdim == 192 and kernel.F_tile.F_bn0 == 128
         )
-        if is_wide_m64:
+        if is_wide_m64 or kernel.F_mode == "batch":
             test.assertNotEqual(kernel.F_pipeline.F_mask, "generic", kernel.filename)
 
     def key(kernel):
-        return (kernel.F_dtype, kernel.F_hdim, repr(kernel.F_pipeline))
+        return (
+            kernel.F_dtype,
+            kernel.F_hdim,
+            kernel.F_mode,
+            repr(kernel.F_pipeline),
+        )
 
     twins = Counter(
         key(k)
         for k in sched
         if k.F_tile.F_bm0 == 128
-        and k.F_mode == "group"
         and k.F_hdim in (64, 128, 192)
         and k.F_tile.F_bn0 == (64 if k.F_hdim == 192 else 128)
         and (k.F_hdim != 192 or k.F_pipeline.F_mask in ("causal", "s_mask"))
+        and (k.F_mode == "group" or k.F_pipeline.F_mask != "generic")
     )
     m64_primary = [
         k
@@ -507,7 +521,6 @@ def _check_sched_m64_twins(test, kernels):
         key(k)
         for k in sched
         if k.F_tile.F_bm0 == 128
-        and k.F_mode == "group"
         and k.F_hdim in (64, 128, 192)
         and k.F_tile.F_bn0 == 128
         and k.F_pipeline.F_mask != "generic"
@@ -893,7 +906,7 @@ message(\"options:${{options}}\")
                 )
                 self.assertEqual(
                     sum(kernel.F_tile.F_bn0 == 128 for kernel in candidates),
-                    {100: 1, 200: 2, 600: 3}[receipt],
+                    {100: 2, 200: 2, 600: 4}[receipt],
                 )
 
     def test_d128_retains_short_query_fallback_tiles(self):
@@ -1076,7 +1089,7 @@ message(\"options:${{options}}\")
         )
         expected = Counter(
             {
-                (mode, mask, lse): (2 if mode == "group" else 1)
+                (mode, mask, lse): 2  # M64 and M128
                 for mode in ("batch", "group")
                 for mask in masks
                 for lse in ("f", "t")
@@ -1109,7 +1122,13 @@ class TestCompiledGfx125D192Dispatch(unittest.TestCase):
             optdim_list=[128, 192, 256] if optdims is None else optdims,
             mask_impl=mask_impl,
         )
-        return _CompiledDispatcher(self, pool, kernels, filter_fn, mutate), kernels
+
+        def m128_batch(trait):
+            return _not_batch_sched_m64(trait) and (
+                filter_fn is None or filter_fn(trait)
+            )
+
+        return _CompiledDispatcher(self, pool, kernels, m128_batch, mutate), kernels
 
     @staticmethod
     def candidate_id(
@@ -1539,7 +1558,7 @@ class TestCompiledGfx125D192Dispatch(unittest.TestCase):
                 if length >= 128:
                     # M128 grid = 2 x 8 heads x ceil(length / 128): 16 at 128 and 256 (= the
                     # CU count) at 2047 and 2048, where only max_seqlen_q >= 2048 takes M64.
-                    # Batch mode has no M64 tile.
+                    # Batch mode: see _not_batch_sched_m64.
                     selected = dispatch.expected_id(
                         mode=mode,
                         hdim=128,
@@ -1658,7 +1677,7 @@ class TestCompiledGfx125D192Dispatch(unittest.TestCase):
     def test_real_dispatch_d128_m64_grid_rule(self):
         # GFX125_D128_SCHED_M64_CONSTRAINT: group mode takes M64xN128 when the M128 grid
         # (2 sequences x 8 heads x Q tiles) is below the CU count, or equals it with
-        # max_seqlen_q >= 2048 and no sliding window. Batch mode has no M64 tile.
+        # max_seqlen_q >= 2048 and no sliding window.
         dispatch, _ = self.compile(kernel_filter="*qr_tdm_sched*")
         for dtype in ("bf16", "fp16"):
             for max_q, cus, window, bm0 in (
@@ -1934,7 +1953,10 @@ class TestCompiledGfx125D64N128Dispatch(unittest.TestCase):
             optdim_list=[64],
             mask_impl="simplified",
         )
-        return _CompiledDispatcher(self, pool, kernels, mutate=mutate), kernels
+        return (
+            _CompiledDispatcher(self, pool, kernels, _not_batch_sched_m64, mutate),
+            kernels,
+        )
 
     @staticmethod
     def sched_id(
@@ -2197,6 +2219,8 @@ class TestCompiledGfx125D64N128Dispatch(unittest.TestCase):
         )
         custom = []
         for kernel in kernels:
+            if not _not_batch_sched_m64(kernel.api_trait()):
+                continue
             if kernel.F_tile.F_bn0 == 128:
                 kernel = replace(
                     kernel, F_tile=replace(kernel.F_tile, F_constraint=CppConstraint())
@@ -2292,11 +2316,6 @@ class TestCompiledGfx125D64N128Dispatch(unittest.TestCase):
                             )
                         ],
                     )
-            # The same small grid in batch mode stays on M128.
-            self.assertEqual(
-                dispatch.run(dtype=dtype, **self.case()),
-                [self.sched_id(dispatch, dtype=dtype, bn0=128)],
-            )
             # Logical K length pointers disqualify the short-K wide-window disjunct.
             self.assertEqual(
                 dispatch.run(
@@ -2463,8 +2482,9 @@ class TestGfx125V128Codegen(unittest.TestCase):
                     kernel.F_tile.F_occupancy,
                     2 if kernel.F_tile.F_bn0 == 256 else 3,
                 )
-                self.assertEqual(kernel.F_pipeline.F_spad, "t")
-                self.assertEqual(kernel.F_pipeline.F_skpad, "t")
+                self.assertEqual(kernel.F_pipeline.F_spad, kernel.F_pipeline.F_skpad)
+                if kernel.F_mode == "group":
+                    self.assertEqual(kernel.F_pipeline.F_spad, "t")
             # The M128 tiles below.
             kernels = [k for k in kernels if k.F_tile.F_bm0 == 128]
             n64 = [k for k in kernels if k.F_tile.F_bn0 == 64]
@@ -3617,7 +3637,7 @@ int main() {
                 [64],
                 "simplified",
             )
-            dispatch = _CompiledDispatcher(self, pool, kernels)
+            dispatch = _CompiledDispatcher(self, pool, kernels, _not_batch_sched_m64)
             for sq, sk, has_cu_sk, group, expected_n in (
                 (127, 128, 0, 0, 64),
                 (128, 128, 0, 0, 128),
@@ -3786,7 +3806,7 @@ int main() {
         pool, kernels = get_fwd_blobs(
             ["gfx1250"], "*d128_bf16*_qr_tdm_sched_*", 600, [128], "simplified"
         )
-        dispatch = _CompiledDispatcher(self, pool, kernels)
+        dispatch = _CompiledDispatcher(self, pool, kernels, _not_batch_sched_m64)
         for mask, lse in ((0, 0), (0, 1), (1, 0), (1, 1)):
             features = dict(
                 mode="batch",
@@ -3879,7 +3899,7 @@ int main() {
             [128, 192, 256],
             "simplified",
         )
-        dispatch = _CompiledDispatcher(self, pool, kernels)
+        dispatch = _CompiledDispatcher(self, pool, kernels, _not_batch_sched_m64)
         family_ids = {
             value
             for kernel, value in dispatch.kernel_ids
@@ -3958,7 +3978,7 @@ int main() {
             [128],
             "simplified",
         )
-        dispatch = _CompiledDispatcher(self, pool, kernels)
+        dispatch = _CompiledDispatcher(self, pool, kernels, _not_batch_sched_m64)
         for mode, group in (("batch", 0), ("group", 1)):
             for mask in (0, 1, 2, 3):
                 for lse in (0, 1):
@@ -4857,9 +4877,127 @@ class TestQrTdmSchedTileDispatchAndSpanBounds(unittest.TestCase):
             m64_n64 = [
                 k for k in kernels if k.F_tile.F_bm0 == 64 and k.F_tile.F_bn0 == 64
             ]
-            self.assertEqual(len(m64_n64), 4)
+            # fp16 / bf16, batch / group, with and without LSE.
+            self.assertEqual(len(m64_n64), 8)
             for k in m64_n64:
                 self.assertEqual(k.F_pipeline.F_mask, expected_mask)
+
+    def test_batch_m64_grid_rule(self):
+        # GFX125_SCHED_M64_BATCH_CONSTRAINTS on the complete dispatch chain, with
+        # batch * nhead_q M128 blocks for seqlen_q = 128.
+        tiles = {}
+        for hdim in (64, 128, 192):
+            pool, kernels = get_fwd_blobs(
+                targets=["gfx1250"],
+                kernel_filter="*_qr_tdm_sched_*",
+                receipt=600,
+                optdim_list=[hdim],
+                mask_impl="simplified",
+            )
+            dispatch = _CompiledDispatcher(self, pool, kernels)
+            tiles[hdim] = dispatch, {i: k.F_tile for k, i in dispatch.kernel_ids}
+
+        dense = dict(mask=0)
+        causal = dict(mask=2, window_size_left=-1, window_size_right=0)
+
+        def window(left, right=0):
+            return dict(mask=2, window_size_left=left, window_size_right=right)
+
+        m128 = (128, None)
+        for dtype, (hdim, blocks, k, mask, expected) in product(
+            ("bf16", "fp16"),
+            (
+                # 128 M128 blocks: the M64 grid fits in 256 CUs; 129: it does not.
+                (64, 128, 1024, dense, (64, 256)),
+                (64, 128, 1023, dense, (64, 128)),
+                (64, 129, 4095, dense, m128),
+                (64, 129, 4096, dense, (64, 256)),
+                (64, 256, 4096, dense, (64, 256)),
+                (64, 257, 16384, dense, m128),
+                (64, 129, 1023, causal, m128),
+                (64, 256, 1024, causal, (64, 256)),
+                (64, 257, 4096, causal, m128),
+                (64, 128, 4096, window(2047), (64, 256)),
+                (64, 128, 4096, window(2046), (64, 128)),
+                (64, 256, 4096, window(2047), (64, 256)),
+                (64, 129, 4096, window(2046), m128),
+                # Top-left causal: 128 queries see at most 128 keys.
+                (64, 128, 4096, dict(causal, mask=1), (64, 128)),
+                (64, 129, 4096, dict(causal, mask=1), m128),
+                (128, 128, 4096, dict(causal, mask=1), (64, 128)),
+                (128, 128, 1024, dense, (64, 256)),
+                (128, 128, 1023, dense, (64, 128)),
+                (128, 129, 4096, dense, m128),
+                (128, 128, 1024, causal, (64, 256)),
+                (128, 129, 4096, causal, m128),
+                (128, 128, 4096, window(4096), (64, 128)),
+                (128, 129, 4096, window(4096), m128),
+                # D192: N128 without a window, N64 with one or for short K filling the CUs.
+                (192, 128, 1024, dense, (64, 128)),
+                (192, 129, 1024, dense, m128),
+                (192, 128, 1024, causal, (64, 128)),
+                (192, 255, 256, causal, m128),
+                (192, 256, 256, causal, (64, 64)),
+                (192, 256, 257, causal, m128),
+                (192, 256, 4096, window(127), (64, 64)),
+                (192, 257, 4096, window(127), m128),
+                # A right window stays on M128.
+                (64, 16, 4096, window(2047, 7), m128),
+                (128, 16, 4096, window(2047, 7), m128),
+                (192, 16, 4096, window(2047, 7), m128),
+            ),
+        ):
+            dispatch, tile_of = tiles[hdim]
+            args = dict(
+                dtype=dtype,
+                num_cus=256,
+                group=0,
+                batch=1,
+                nhead_q=blocks,
+                nhead_k=blocks,
+                hdim_q=hdim,
+                hdim_v=min(hdim, 128),
+                seqlen_q=128,
+                max_seqlen_q=128,
+                seqlen_k=k,
+                **mask,
+            )
+            with self.subTest(
+                dtype=dtype, hdim=hdim, blocks=blocks, k=k, mask=mask
+            ):
+                tile = tile_of[dispatch.run(**args)[0]]
+                self.assertEqual(tile.F_bm0, expected[0])
+                if expected[1] is not None:
+                    self.assertEqual(tile.F_bn0, expected[1])
+                # Length pointers that were not measured keep M128.
+                for pointer in ("has_sq_ptr", "has_sk_ptr"):
+                    selected = dispatch.run(**args, **{pointer: 1})[0]
+                    self.assertEqual(tile_of[selected].F_bm0, 128, pointer)
+
+        # Square causal launches beyond the M64 grid: 8 heads x 17 or more M128 tiles.
+        for hdim, length, k_step, expected in (
+            (128, 2176, 0, (64, 128)),
+            (128, 2176, -1, m128),
+            (192, 2176, 0, m128),
+        ):
+            dispatch, tile_of = tiles[hdim]
+            with self.subTest(hdim=hdim, length=length, k_step=k_step):
+                selected = dispatch.run(
+                    num_cus=256,
+                    batch=1,
+                    nhead_q=8,
+                    nhead_k=8,
+                    hdim_q=hdim,
+                    hdim_v=128,
+                    seqlen_q=length,
+                    max_seqlen_q=length,
+                    seqlen_k=length + k_step,
+                    **causal,
+                )[0]
+                tile = tile_of[selected]
+                self.assertEqual(tile.F_bm0, expected[0])
+                if expected[1] is not None:
+                    self.assertEqual(tile.F_bn0, expected[1])
 
     def test_v128_async_o_span_uses_tile_bm0_minus_one(self):
         for hdim in (128, 192):
@@ -5115,7 +5253,7 @@ class TestQrTdmSchedTileDispatchAndSpanBounds(unittest.TestCase):
             optdim_list=[128],
             mask_impl="simplified",
         )
-        dispatch = _CompiledDispatcher(self, pool, kernels)
+        dispatch = _CompiledDispatcher(self, pool, kernels, _not_batch_sched_m64)
         by_id = {idx: k for k, idx in dispatch.kernel_ids}
 
         def selected_tile(**kwargs):

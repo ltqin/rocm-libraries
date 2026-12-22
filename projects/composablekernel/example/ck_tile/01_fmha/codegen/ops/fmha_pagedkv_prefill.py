@@ -717,11 +717,15 @@ class KernelComponentFactoryGfx125(KernelComponentFactoryBase):
     arch = ArchTrait("gfx125")
 
     # M64 doubles the workgroups of M128: it wins while the M128 grid has at most one workgroup
-    # per CU. N256 halves the K/V loads, except for windows not much wider than the tile.
+    # per CU. N256 halves the K/V loads, except for windows not much wider than the tile and for
+    # short K; the rows of a top-left causal mask see no more keys than there are queries.
     _D64_M64_CONSTRAINT = CppConstraint("get_num_blocks(128) <= num_cus")
     _D64_M64_N256_CONSTRAINT = _D64_M64_CONSTRAINT & CppConstraint(
-        "t.mask_type == mask_enum::no_mask || a.window_size_left < 0"
-        " || a.window_size_left >= 2047"
+        "(t.mask_type == mask_enum::no_mask || a.window_size_left < 0"
+        " || a.window_size_left >= 2047)"
+        " && (t.mask_type != mask_enum::mask_top_left || a.max_seqlen_q >= 1024)"
+        " && a.seqlen_k / (t.is_group_mode ? a.batch : 1)"
+        " >= (get_num_blocks(64) <= num_cus ? 1024 : 2048)"
     )
 
     # Tiles qr_pagedkv_tdm_sched is instantiated for, keyed by (hdim, hdim_v). Dispatch takes

@@ -1579,6 +1579,53 @@ std::size_t ParseSelectedKeyTileSize(const std::string& kernel_name)
     return static_cast<std::size_t>(std::stoul(kernel_name.substr(x1 + 1, x2 - x1 - 1)));
 }
 
+// kN0 of the batch-mode M64 tile, 0 when the launch keeps M128. Mirrors
+// GFX125_SCHED_M64_BATCH_CONSTRAINTS in fmha_fwd.py, in its dispatch order.
+int BatchSchedM64TileN(const ForwardCase& c,
+                       bool group,
+                       std::size_t m128_blocks,
+                       std::size_t m64_blocks,
+                       int num_cus,
+                       int max_seqlen_q,
+                       int seqlen_k)
+{
+    if(group || !c.scheduled || c.virtual_sink || c.pointers == SequencePointers::PerSequence)
+        return 0;
+    const bool no_mask = c.mask == mask_enum::no_mask;
+    const bool causal =
+        (c.mask == mask_enum::mask_top_left || c.mask == mask_enum::mask_bottom_right) &&
+        c.window_size_right == 0;
+    const bool full_causal = causal && c.window_size_left < 0;
+    const bool wide_causal = full_causal || (causal && c.window_size_left >= 2047);
+    const bool m64_fits    = m64_blocks <= static_cast<std::size_t>(num_cus);
+    const bool m128_fits   = m128_blocks <= static_cast<std::size_t>(num_cus);
+    const bool m128_fills  = m128_blocks == static_cast<std::size_t>(num_cus);
+    const bool known_k     = c.pointers != SequencePointers::BatchCumulative &&
+                         c.pointers != SequencePointers::BatchCumulativeK;
+    const bool long_k =
+        known_k && seqlen_k >= 1024 && (c.mask != mask_enum::mask_top_left || max_seqlen_q >= 1024);
+    const bool square = known_k && seqlen_k == max_seqlen_q;
+    if(c.dimension == 192)
+    {
+        if((no_mask || full_causal) && m64_fits)
+            return 128;
+        const bool short_k =
+            known_k && max_seqlen_q <= 2048 && m128_fills && seqlen_k <= 2LL * max_seqlen_q;
+        return causal && m128_fits && (c.window_size_left >= 0 || short_k) ? 64 : 0;
+    }
+    if(c.dimension == 128)
+    {
+        if((no_mask || full_causal) && m64_fits && long_k)
+            return 256;
+        const bool square_causal = full_causal && m128_fits && square && max_seqlen_q >= 1024;
+        return ((no_mask || causal) && m64_fits) || square_causal ? 128 : 0;
+    }
+    if(long_k && (((no_mask || wide_causal) && m64_fits) || (wide_causal && m128_fits) ||
+                  (no_mask && m128_fits && seqlen_k >= 4096)))
+        return 256;
+    return (no_mask || causal) && m64_fits ? 128 : 0;
+}
+
 // Host-side dispatch specification mirroring fmha_fwd.py for the GPU numeric suite; threshold
 // mutation boundaries are independently tested in test_fmha_fwd_codegen.py.
 std::string ExpectedKernel(const ForwardCase& c,
@@ -1646,11 +1693,14 @@ std::string ExpectedKernel(const ForwardCase& c,
            (!has_k_ptrs && static_cast<long long>(seqlen_k) <= 6144LL * batch))) ||
          (m128_blocks <= cus && c.window_size_left < 0 && !has_k_ptrs && max_seqlen_q <= 2048 &&
           static_cast<long long>(seqlen_k) <= 2LL * max_seqlen_q * batch));
-    const int base_n     = c.dimension == 192 && (c.expected_n == 128 || c.expected_n == 96) ? 64
-                           : ((c.dimension == 64 || c.dimension == 128) && c.expected_n == 256)
-                               ? 128
-                               : c.expected_n;
+    const int base_n = c.dimension == 192 && (c.expected_n == 128 || c.expected_n == 96) ? 64
+                       : ((c.dimension == 64 || c.dimension == 128) && c.expected_n == 256)
+                           ? 128
+                           : c.expected_n;
+    const int batch_m64_n =
+        BatchSchedM64TileN(c, group, m128_blocks, m64_blocks, num_cus, max_seqlen_q, seqlen_k);
     const int n          = c.virtual_sink         ? 64
+                           : batch_m64_n > 0      ? batch_m64_n
                            : sched_m64_n256       ? 256
                            : sched_m64_d192_n128  ? 128
                            : sched_m64_d192       ? 64
@@ -1666,8 +1716,8 @@ std::string ExpectedKernel(const ForwardCase& c,
     const bool sched_m64_n128 = use_scheduled && group &&
                                 (c.dimension == 64 || c.dimension == 128) && n == 128 &&
                                 (m128_blocks < cus || fill_once);
-    const bool sched_m64 =
-        sched_m64_n256 || sched_m64_n128 || sched_m64_d192 || sched_m64_d192_n128;
+    const bool sched_m64 = batch_m64_n > 0 || sched_m64_n256 || sched_m64_n128 || sched_m64_d192 ||
+                           sched_m64_d192_n128;
     const bool has_cu_k_ptr = c.pointers == SequencePointers::Cumulative ||
                               c.pointers == SequencePointers::BatchCumulative ||
                               c.pointers == SequencePointers::BatchCumulativeK;
@@ -2161,7 +2211,17 @@ TEST_P(QrTdmSchedForward, GeneratedDispatcherAndIndependentFp32)
     const auto expected               = reference::Compute(reference_sequences);
     const std::size_t actual_key_tile = ParseSelectedKeyTileSize(selected_kernel);
     ASSERT_GT(actual_key_tile, 0u) << selected_kernel;
-    if(!c.virtual_sink && c.pointers != SequencePointers::AboveCuGrid)
+    // Batch cases give the K tile of the M128 grid; ExpectedKernel covers the M64 launches.
+    const auto takes_batch_m64 = [&](int num_cus) {
+        return BatchSchedM64TileN(c,
+                                  sequences.group,
+                                  grid_blocks,
+                                  m64_grid_blocks,
+                                  num_cus,
+                                  args.max_seqlen_q,
+                                  args.seqlen_k) > 0;
+    };
+    if(!c.virtual_sink && c.pointers != SequencePointers::AboveCuGrid && !takes_batch_m64(256))
     {
         EXPECT_EQ(ParseSelectedKeyTileSize(ExpectedKernel(c,
                                                           lse,
@@ -2176,7 +2236,8 @@ TEST_P(QrTdmSchedForward, GeneratedDispatcherAndIndependentFp32)
                                                           batch)),
                   static_cast<std::size_t>(c.expected_n));
     }
-    if(properties.multiProcessorCount >= 256 && !c.virtual_sink)
+    if(properties.multiProcessorCount >= 256 && !c.virtual_sink &&
+       !takes_batch_m64(properties.multiProcessorCount))
         EXPECT_EQ(actual_key_tile, static_cast<std::size_t>(c.expected_n));
     const reference::AccuracyContract contract{std::is_same_v<DataTypeConfig, FmhaFwdFp16> ? 10 : 7,
                                                actual_key_tile};
