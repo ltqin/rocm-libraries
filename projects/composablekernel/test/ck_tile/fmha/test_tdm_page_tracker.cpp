@@ -108,6 +108,30 @@ TEST(TdmPageTracker, SaturatesPastLastPage)
 }
 
 // An empty sequence has no pages: every row maps to page 0 instead of a negative page.
+// The page of the next tile, found from the page-local row, is the page of its sequence row, also
+// past the last page.
+TEST(TdmPageTracker, NextTileBlockMatchesTheRowOfTheNextTile)
+{
+    constexpr index_t kTile = 2;
+    static_assert(kPage % kTile == 0);
+    const Fixture f;
+    for(const index_t num_blocks : {1, 2, 3})
+    {
+        const auto t = f.tracker(num_blocks);
+        for(index_t row = 0; row < (num_blocks + 2) * kPage; row += kTile)
+        {
+            const index_t block = t.get_block_index({row, 0});
+            const index_t local = t.to_local_window_origin(block, {row, 0})[ck_tile::number<0>{}];
+            const index_t next  = t.get_block_index({row + kTile, 0});
+            EXPECT_EQ(t.next_tile_block<kTile>(block, local), next) << row;
+
+            const auto position = t.make_position<kTile>({row, 0});
+            EXPECT_EQ(position.block, block) << row;
+            EXPECT_EQ(position.next_physical_block, f.table[next]) << row;
+        }
+    }
+}
+
 TEST(TdmPageTracker, NoPagesMapsEveryRowToPageZero)
 {
     const Fixture f;
