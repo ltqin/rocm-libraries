@@ -482,21 +482,25 @@ if(SUPPORTED_GPU_TARGETS MATCHES "gfx125")
 
     # Built like the generated qr_pagedkv_tdm_sched blobs (expert scheduling mode, denormal
     # flush), which the default gfx125x build does not compile.
-    foreach(dtype IN ITEMS bf16 fp16)
-        set(target test_ck_tile_fmha_qr_tdm_sched_paged_${dtype})
-        add_qr_tdm_sched_gtest(${target} test_qr_tdm_sched_paged.cpp)
-        if(TARGET ${target})
-            # Same edge as test_ck_tile_fmha_tdm_page_tracker above.
-            add_dependencies(${TEST_NAME} ${target})
-            target_compile_options(${target} PRIVATE -Wno-float-equal
-                "SHELL:-mllvm -amdgpu-expert-scheduling-mode"
-                "SHELL:-mllvm -structurizecfg-skip-uniform-regions"
-                -fgpu-flush-denormals-to-zero)
-            if(dtype STREQUAL "fp16")
+    foreach(head_dim IN ITEMS 64 128)
+        foreach(dtype IN ITEMS bf16 fp16)
+            set(target test_ck_tile_fmha_qr_tdm_sched_paged_d${head_dim}_${dtype})
+            add_qr_tdm_sched_gtest(${target} test_qr_tdm_sched_paged.cpp)
+            if(TARGET ${target})
+                # Same edge as test_ck_tile_fmha_tdm_page_tracker above.
+                add_dependencies(${TEST_NAME} ${target})
                 target_compile_definitions(${target} PRIVATE
-                    CK_TILE_FMHA_QR_TDM_SCHED_PAGED_TEST_FP16=1)
+                    CK_TILE_FMHA_QR_TDM_SCHED_PAGED_TEST_HEAD_DIM=${head_dim})
+                target_compile_options(${target} PRIVATE -Wno-float-equal
+                    "SHELL:-mllvm -amdgpu-expert-scheduling-mode"
+                    "SHELL:-mllvm -structurizecfg-skip-uniform-regions"
+                    -fgpu-flush-denormals-to-zero)
+                if(dtype STREQUAL "fp16")
+                    target_compile_definitions(${target} PRIVATE
+                        CK_TILE_FMHA_QR_TDM_SCHED_PAGED_TEST_FP16=1)
+                endif()
             endif()
-        endif()
+        endforeach()
     endforeach()
 
     add_qr_tdm_sched_gtest(test_ck_tile_fmha_qr_tdm_sched_softmax
@@ -516,8 +520,10 @@ if(SUPPORTED_GPU_TARGETS MATCHES "gfx125")
         -fgpu-flush-denormals-to-zero)
     add_dependencies(${TEST_NAME} test_ck_tile_fmha_fwd_dynq_quant)
 
-    foreach(geometry IN ITEMS d128_n128 d192_n64 d192_n128)
-        if(geometry MATCHES "d128")
+    foreach(geometry IN ITEMS d64_n128 d128_n128 d192_n64 d192_n128)
+        if(geometry MATCHES "d64")
+            set(head_dim 64)
+        elseif(geometry MATCHES "d128")
             set(head_dim 128)
         else()
             set(head_dim 192)

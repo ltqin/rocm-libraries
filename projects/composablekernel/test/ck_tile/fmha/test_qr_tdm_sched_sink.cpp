@@ -30,7 +30,10 @@ constexpr const char* kDtype = "bf16";
 #endif
 constexpr int kD  = CK_TILE_FMHA_SINK_TEST_HEAD_DIM;
 constexpr int kN  = CK_TILE_FMHA_SINK_TEST_TILE_N;
-constexpr int kDv = 128;
+constexpr int kDv = kD == 64 ? 64 : 128;
+// No D64 instance takes sink tokens in the mask: the kernel does not fit the three-workgroup
+// VGPR budget of the D64 tile without spilling.
+constexpr bool kTokenSinkSupported = kD != 64;
 
 void Check(hipError_t rc)
 {
@@ -97,7 +100,7 @@ bool Valid(const Config& c, int q, int k)
 template <bool Mask, bool HasSink, bool Lse>
 void Launch(const Config& c, fmha_fwd_args args)
 {
-    using Base   = typename ck_tile::test::Model<kD, false, Mask, Lse, Data, kN>::Problem;
+    using Base   = typename ck_tile::test::Model<kD, false, Mask, Lse, Data, kN, kDv>::Problem;
     using Traits = ck_tile::TileFmhaTraits<true,
                                            true,
                                            true,
@@ -156,10 +159,10 @@ void Launch(const Config& c, fmha_fwd_args args)
             EXPECT_FALSE(supported([](fmha_fwd_args& a) { a.stride_o += 4; }));
             EXPECT_FALSE(supported([](fmha_fwd_args& a) { a.nhead_stride_o += 4; }));
             EXPECT_FALSE(supported([](fmha_fwd_args& a) { a.batch_stride_o += 4; }));
-            EXPECT_FALSE(supported([](fmha_fwd_args& a) { a.hdim_v = 64; }));
+            EXPECT_FALSE(supported([](fmha_fwd_args& a) { a.hdim_v = kDv / 2; }));
             EXPECT_FALSE(
                 supported([](fmha_fwd_args& a) { a.o_ptr = static_cast<char*>(a.o_ptr) + 2; }));
-            // Limit: 127 * stride_o * 2 + 256 <= 2^32.
+            // Limit: 127 * stride_o * 2 + 2 * hdim_v <= 2^32.
             EXPECT_TRUE(supported([](fmha_fwd_args& a) { a.stride_o = 16909312; }));
             EXPECT_FALSE(supported([](fmha_fwd_args& a) { a.stride_o = 16909320; }));
         }
@@ -196,7 +199,9 @@ void Launch(const Config& c, fmha_fwd_args args)
 template <bool Mask, bool HasSink>
 void SelectLse(const Config& c, const fmha_fwd_args& args)
 {
-    if(c.lse)
+    if constexpr(HasSink && !kTokenSinkSupported)
+        throw std::invalid_argument("sink tokens are not supported for this head dim");
+    else if(c.lse)
         Launch<Mask, HasSink, true>(c, args);
     else
         Launch<Mask, HasSink, false>(c, args);
@@ -401,6 +406,8 @@ TEST_P(QrTdmSchedSink, DirectPaddedBatch)
     const auto [case_index, lse] = GetParam();
     auto config                  = kSinkCases[case_index].config;
     config.lse                   = lse;
+    if(config.has_sink && !kTokenSinkSupported)
+        GTEST_SKIP() << "sink tokens are not supported for this head dim";
     SCOPED_TRACE(kSinkCases[case_index].name);
     EXPECT_EQ(CheckSink(config), 0);
 }

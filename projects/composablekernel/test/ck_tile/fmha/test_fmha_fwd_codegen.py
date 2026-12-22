@@ -24,6 +24,7 @@ _CK_ROOT = Path(__file__).resolve().parents[3]
 _FMHA_EXAMPLE_DIR = _CK_ROOT / "example" / "ck_tile" / "01_fmha"
 sys.path.insert(0, str(_FMHA_EXAMPLE_DIR))
 
+from codegen.cpp_symbol_map import BOOL_MAP  # noqa: E402
 from codegen.ops.fmha_fwd_splitkv import get_fwd_splitkv_blobs  # noqa: E402
 from codegen.ops.fmha_fwd import (  # noqa: E402
     CppConstraint,
@@ -86,10 +87,7 @@ _D192_GROUP_NMASK_FILENAME = _D192_BATCH_NMASK_FILENAME.replace("_batch_", "_gro
 _D192_BATCH_N128_FILENAME = _D192_BATCH_NMASK_FILENAME.replace(
     "b128x64x32", "b128x128x32"
 ).replace("_o2_", "_o1_")
-_D192_SELECTOR = (
-    "a.hdim_q == 192 && a.hdim_v == 128 && a.sink_ptr == nullptr && "
-    "a.max_seqlen_q >= 128"
-)
+_D192_SELECTOR = "a.hdim_q == 192 && a.hdim_v == 128 && a.max_seqlen_q >= 128"
 
 
 def _generate(receipt, optdim_list=None):
@@ -206,6 +204,7 @@ struct fmha_fwd_args {
     int window_size_left = -1, window_size_right = -1;
     int batch = 2, nhead_q = 8, nhead_k = 2;
     const void* sink_ptr = nullptr;
+    int sink_size = 0;
     const void* seqlen_k_ptr = nullptr;
     const void* cu_seqlen_k_ptr = nullptr;
     const void* o_ptr = nullptr;
@@ -240,7 +239,7 @@ int main() {
          >> has_cu_sk >> has_sk_ptr >> has_sink_ptr >> o_offset >> a.stride_o
          >> a.nhead_stride_o >> a.batch_stride_o >> a.block_scale_size_q
          >> a.block_scale_size_kv
-         >> layout >> has_cu_sq >> has_sq_ptr)) return 2;
+         >> layout >> has_cu_sq >> has_sq_ptr >> a.sink_size)) return 2;
     t.mask_type = static_cast<mask_enum>(mask);
     t.bias_type = static_cast<bias_enum>(bias);
     t.qscale_type = static_cast<quant_scale_enum>(scale);
@@ -424,6 +423,7 @@ class _CompiledDispatcher:
             layout=-1,
             has_cu_sq=0,
             has_sq_ptr=0,
+            sink_size=0,
         )
         if changes.keys() - case.keys():
             raise ValueError(
@@ -1946,6 +1946,7 @@ class TestCompiledGfx125D64N128Dispatch(unittest.TestCase):
         dtype="bf16",
         mode="batch",
         bm0=128,
+        sink="f",
     ):
         return dispatch.expected_id(
             mode=mode,
@@ -1957,7 +1958,7 @@ class TestCompiledGfx125D64N128Dispatch(unittest.TestCase):
             bm0=bm0,
             bn0=bn0,
             spad=spad,
-            sink="f",
+            sink=sink,
         )
 
     @staticmethod
@@ -2051,6 +2052,39 @@ class TestCompiledGfx125D64N128Dispatch(unittest.TestCase):
             dispatch.run(dtype=dtype, has_sink_ptr=1, **self.case()),
             [self.sched_id(dispatch, dtype=dtype, bn0=128)],
         )
+
+    def test_sink_logit_uses_its_own_sched_instance(self):
+        dispatch, kernels = self.compile()
+        for dtype, mask in product(("bf16", "fp16"), (0, 1, 2)):
+            args = dict(
+                self.case(), dtype=dtype, mask=mask, window_size_right=0, sink=1
+            )
+            fields = dict(dtype=dtype, mask="s_mask" if mask else "s_no", bn0=128)
+            with self.subTest(dtype=dtype, mask=mask):
+                self.assertEqual(
+                    dispatch.run(**args, has_sink_ptr=1),
+                    [self.sched_id(dispatch, sink="t", **fields)],
+                )
+                # Mask sink tokens, with or without a logit, and LSE stay on qr_tdm.
+                sched_ids = {
+                    self.sched_id(dispatch, sink=sink, **fields) for sink in ("f", "t")
+                }
+                for changes in (
+                    dict(sink_size=4),
+                    dict(sink_size=4, has_sink_ptr=1),
+                    dict(lse=1, has_sink_ptr=1),
+                ):
+                    result = dispatch.run(**(args | changes))
+                    self.assertGreaterEqual(result[0], 0)
+                    self.assertFalse(sched_ids.intersection(result))
+        # The logit is compiled in for the sink instances only, without mask sink tokens.
+        for kernel in kernels:
+            if kernel.F_pipeline.tag == "qr_tdm_sched":
+                sink = BOOL_MAP[kernel.F_pipeline.F_sink]
+                source = kernel.render()
+                self.assertIn(
+                    f"FmhaTdmSchedPolicyFor<fmha_pipeline_problem>, {sink}>;", source
+                )
 
     def test_fp16_n128_inside_contract(self):
         self.check_n128_inside_contract("fp16")
@@ -2372,7 +2406,7 @@ class TestGfx125V128Codegen(unittest.TestCase):
             len(kernels) - len(m64) - len(m256),
             sum(
                 (
-                    2 * {0: 12, 100: 8, 200: 4, 600: 12}[receipt]
+                    2 * {0: 18, 100: 12, 200: 6, 600: 18}[receipt]
                     if dim == 64
                     else (
                         count * 2 + (0 if receipt == 100 else 4)
@@ -2435,9 +2469,10 @@ class TestGfx125V128Codegen(unittest.TestCase):
             kernels = [k for k in kernels if k.F_tile.F_bm0 == 128]
             n64 = [k for k in kernels if k.F_tile.F_bn0 == 64]
             n128 = [k for k in kernels if k.F_tile.F_bn0 == 128]
-            self.assertEqual(len(n64), 12)
+            # LSE, no LSE and no LSE with a sink logit.
+            self.assertEqual(len(n64), 18)
             # Both widths share aligned/padded batch and padded group traits.
-            self.assertEqual(len(n128), 12)
+            self.assertEqual(len(n128), 18)
             for kernel in kernels:
                 self.assertEqual(kernel.F_tile.F_bm0, 128)
                 self.assertEqual(kernel.F_tile.F_bn1, 64)
@@ -2472,8 +2507,8 @@ class TestGfx125V128Codegen(unittest.TestCase):
             kernels = [k for k in kernels if k.F_tile.F_bm0 == 128]
             n64 = [k for k in kernels if k.F_tile.F_bn0 == 64]
             n128 = [k for k in kernels if k.F_tile.F_bn0 == 128]
-            self.assertEqual(len(n64), 18)
-            self.assertEqual(len(n128), 12)
+            self.assertEqual(len(n64), 27)
+            self.assertEqual(len(n128), 18)
             self.assertEqual({k.F_pipeline.F_mask for k in n128}, {"no", "causal"})
             self.assertTrue(any(k.F_pipeline.F_mask == "generic" for k in n64))
             self.assertEqual({k.F_mode for k in n128}, {"batch", "group"})
@@ -3432,9 +3467,11 @@ class TestGfx125PagedKVTdmSchedGateCodegen(unittest.TestCase):
         self.assertEqual(branch_count, len(sched_kernels))
         self.assertEqual(gate_count, branch_count)
 
-        # d64 / d128, fp16 / bf16, batch / group, with and without a mask.
+        # d64 / d128, fp16 / bf16, batch / group, with and without a mask; d64 also has
+        # sink instances.
         self.assertEqual(
-            Counter(kernel.F_hdim for kernel in sched_kernels), {64: 8, 128: 8}
+            Counter((k.F_hdim, k.F_pipeline.F_sink) for k in sched_kernels),
+            {(64, "f"): 8, (64, "t"): 8, (128, "f"): 8},
         )
 
         # The first matching branch wins, so within one (hdim, dtype, mode) chain a
@@ -3467,19 +3504,19 @@ class TestGfx125PagedKVTdmSchedGateCodegen(unittest.TestCase):
         for call, count in expected.items():
             self.assertEqual(api.count(call), count, call)
 
-        # No sink support: no sink instance, the pipeline built without it, and a
-        # sink logit declined in every branch.
+        # The sink logit is compiled in for the sink instances only, and each branch checks
+        # sink_ptr accordingly. No instance takes mask sink tokens.
         for kernel in sched_kernels:
-            self.assertEqual(kernel.F_pipeline.F_sink, "f")
             self.assertIn(
-                f"ck_tile::FmhaTdmSchedPolicyFor<fmha_pipeline_problem_{kernel.F_idx}>, false>;",
+                f"ck_tile::FmhaTdmSchedPolicyFor<fmha_pipeline_problem_{kernel.F_idx}>, "
+                f"{BOOL_MAP[kernel.F_pipeline.F_sink]}>;",
                 kernel.template,
             )
+        gate = " && fmha_fwd_pagedkv_tdm_sched_applicable("
+        sinks = Counter(kernel.F_pipeline.F_sink for kernel in sched_kernels)
+        self.assertEqual(api.count("a.sink_ptr == nullptr" + gate), sinks["f"])
         self.assertEqual(
-            api.count(
-                "a.sink_ptr == nullptr && fmha_fwd_pagedkv_tdm_sched_applicable("
-            ),
-            gate_count,
+            api.count("a.sink_ptr != nullptr && a.sink_size == 0" + gate), sinks["t"]
         )
 
 

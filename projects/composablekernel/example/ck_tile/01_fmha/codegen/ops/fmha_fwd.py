@@ -137,7 +137,7 @@ using fmha_traits = {F_traits_wrapper_begin}ck_tile::TileFmhaTraits<{F_spad},
                                             {F_qscale},
                                             {F_occupancy},
                                             {F_skip},
-                                            {F_sink},
+                                            {F_mask_sink},
                                             {F_max_logits}>{F_traits_wrapper_end};
 
 using fmha_variant = ck_tile::ComposedAttention<{F_logits} * ck_tile::LOGITS_SOFT_CAP, CK_TILE_FMHA_FWD_FAST_EXP2>;
@@ -1052,9 +1052,10 @@ class FmhaFwdKernel:
             ],
             F_progressive_ds_load_k=BOOL_MAP[self.F_pipeline.F_progressive_ds_load_k],
             F_pipeline=PIPELINE_MAP[self.F_pipeline.tag],
-            # Virtual sink: none in qr_tdm_sched, F_sink in qr_tdm_fp8_sched; API checks sink_ptr.
+            # The last argument enables the virtual sink (the sink_ptr logit).
             F_pipeline_extra_args=(
-                ", ck_tile::FmhaTdmSchedPolicyFor<fmha_pipeline_problem>, false"
+                ", ck_tile::FmhaTdmSchedPolicyFor<fmha_pipeline_problem>, "
+                + BOOL_MAP[self.F_pipeline.F_sink]
                 if self.F_pipeline.tag == "qr_tdm_sched"
                 else (
                     ", ck_tile::FmhaTdmSchedFp8PolicyFor<fmha_pipeline_problem>, "
@@ -1066,6 +1067,11 @@ class FmhaFwdKernel:
             F_kernel=self._get_cpp_kernel_class_name(self.F_pipeline.tag),
             F_kargs_creator=self._get_cpp_kargs_creator_func_name(self.F_pipeline.tag),
             F_sink=BOOL_MAP[self.F_pipeline.F_sink],
+            # qr_tdm_sched sink instances take the sink_ptr logit only. Without mask sink
+            # tokens the problem keeps the row-range mask.
+            F_mask_sink=BOOL_MAP[
+                "f" if self.F_pipeline.tag == "qr_tdm_sched" else self.F_pipeline.F_sink
+            ],
             F_packgqa=", true" if is_packgqa else "",
             # Packed GQA wraps the traits so the problem folds query heads into rows.
             F_traits_wrapper_begin=(
@@ -2301,6 +2307,9 @@ class KernelComponentFactoryGfx125(CompatibilityRuleFactory):
     # Pipelines whose tiles carry F_pipeline_tag (see check_tile_owner).
     _PIPELINES_WITH_OWN_TILES = ("qr_tdm_pingpong",)
 
+    # Head dims with qr_tdm_sched instances for a per-head sink logit.
+    _QR_TDM_SCHED_SINK_HDIMS = (64,)
+
     # Define scheduled tiles and their default runtime constraints once.
     # Codegen inventory and pipeline compatibility share these entries.
     _QR_TDM_SCHED_TILES = {
@@ -2968,7 +2977,6 @@ class KernelComponentFactoryGfx125(CompatibilityRuleFactory):
                         pipelines.append(FmhaFwdPipeline("qr_tdm_pingpong", "row", "t", "t", "t", "t", logits, bias, lse, "f", qscale, mask, "f", "f", sink, F_constraint=mask_constraint))  # fmt: skip
 
             if (hdim, hdim_v) in cls._QR_TDM_SCHED_TILES:
-                # Finite virtual-sink logits retain the existing qr_tdm fallback.
                 sched_seqlen_q = "a.max_seqlen_q >= 128"
                 if (hdim, hdim_v) == (128, 128):
                     sched_seqlen_q += (
@@ -2976,8 +2984,7 @@ class KernelComponentFactoryGfx125(CompatibilityRuleFactory):
                     )
                 sched_constraint = CppConstraint(
                     f"a.hdim_q == {hdim} && "
-                    f"a.hdim_v == {hdim_v} && a.sink_ptr == nullptr && "
-                    f"{sched_seqlen_q} && "
+                    f"a.hdim_v == {hdim_v} && {sched_seqlen_q} && "
                     f"t.hdim_q == {hdim} && t.hdim_v == {hdim_v}"
                 )
                 if hdim in (128, 192):
@@ -2988,21 +2995,28 @@ class KernelComponentFactoryGfx125(CompatibilityRuleFactory):
                         "a.stride_o % 8 == 0 && a.nhead_stride_o % 8 == 0 && "
                         "(t.is_group_mode || a.batch_stride_o % 8 == 0)"
                     )
-                for mask, lse in itertools.product(
-                    get_mask_map(mask_impl).keys(), ["t", "f"]
+                # Sink instances serve a sink_ptr logit; mask sink tokens stay on qr_tdm.
+                for mask, (lse, sink) in itertools.product(
+                    get_mask_map(mask_impl).keys(),
+                    [("t", "f"), ("f", "f")]
+                    + ([("f", "t")] if hdim in cls._QR_TDM_SCHED_SINK_HDIMS else []),
                 ):
                     head_pad = "f" if hdim == 64 else "t"
-                    mask_sched_constraint = sched_constraint
+                    mask_sched_constraint = sched_constraint & CppConstraint(
+                        "a.sink_ptr != nullptr && a.sink_size == 0"
+                        if sink == "t"
+                        else "a.sink_ptr == nullptr"
+                    )
                     if mask == "causal":
                         # Under -m generic, shifted-right causal (window_size_left < 0 &&
                         # window_size_right != 0) keeps qr_tdm; finite lower-left windows
                         # (window_size_left >= 0) are rejected across all fmha_fwd pipelines
                         # (FmhaFwdKernel).
-                        mask_sched_constraint = sched_constraint & CppConstraint(
+                        mask_sched_constraint &= CppConstraint(
                             "a.window_size_right == 0"
                         )
-                    pipelines.append(FmhaFwdPipeline("qr_tdm_sched", "row", "f", "f", head_pad, head_pad, "f", "no", lse, "f", qscale, mask, "f", "f", "f", F_constraint=mask_sched_constraint))  # fmt: skip
-                    pipelines.append(FmhaFwdPipeline("qr_tdm_sched", "row", "t", "t", head_pad, head_pad, "f", "no", lse, "f", qscale, mask, "f", "f", "f", F_constraint=mask_sched_constraint))  # fmt: skip
+                    pipelines.append(FmhaFwdPipeline("qr_tdm_sched", "row", "f", "f", head_pad, head_pad, "f", "no", lse, "f", qscale, mask, "f", "f", sink, F_constraint=mask_sched_constraint))  # fmt: skip
+                    pipelines.append(FmhaFwdPipeline("qr_tdm_sched", "row", "t", "t", head_pad, head_pad, "f", "no", lse, "f", qscale, mask, "f", "f", sink, F_constraint=mask_sched_constraint))  # fmt: skip
 
         elif dtype in cls._DT_FP8_FP8BF16:
             # Neither LSE nor dropout is supported. Alibi is held back: its near-one-hot P leaves a
