@@ -3366,7 +3366,7 @@ class TestGfx125V128Codegen(unittest.TestCase):
             # All supported scheduled head dimensions use expert scheduling mode.
             d128.replace("d128", "d64"),
             d128.replace("d128", "d64").replace("bf16", "fp16"),
-            # Paged-KV counterpart: qr_pagedkv_tdm_sched currently only ships
+            # Paged-KV counterpart: qr_pagedkv_tdm_sched ships hdim=64 and
             # hdim=128.
             pk128,
             # Near-miss: the generic (non-tdm_sched) paged pipeline must not
@@ -3376,6 +3376,8 @@ class TestGfx125V128Codegen(unittest.TestCase):
             # qr_tdm_pingpong LSE instances keep the default
             d128.replace("qr_tdm_sched", "qr_tdm_pingpong"),
             d128.replace("qr_tdm_sched", "qr_tdm_pingpong").replace("_nlse_", "_lse_"),
+            pk128.replace("d128", "d64"),
+            pk128.replace("d128", "d256"),
         ]
         with tempfile.TemporaryDirectory() as directory:
             script = Path(directory) / "flags.cmake"
@@ -3400,7 +3402,7 @@ class TestGfx125V128Codegen(unittest.TestCase):
                 self.assertTrue(line.startswith(f"{i}:"))
                 self.assertEqual(
                     "-amdgpu-expert-scheduling-mode" in line,
-                    i in (0, 1, 2, 3, 5, 12, 13, 14, 16),
+                    i in (0, 1, 2, 3, 5, 12, 13, 14, 16, 18),
                 )
                 self.assertNotIn("-wwm-regalloc=fast", line)
 
@@ -3430,8 +3432,10 @@ class TestGfx125PagedKVTdmSchedGateCodegen(unittest.TestCase):
         self.assertEqual(branch_count, len(sched_kernels))
         self.assertEqual(gate_count, branch_count)
 
-        # fp16 / bf16, batch / group, with and without a mask.
-        self.assertEqual(len(sched_kernels), 8)
+        # d64 / d128, fp16 / bf16, batch / group, with and without a mask.
+        self.assertEqual(
+            Counter(kernel.F_hdim for kernel in sched_kernels), {64: 8, 128: 8}
+        )
 
         # The first matching branch wins, so within one (hdim, dtype, mode) chain a
         # generic branch ahead of a tdm_sched one would take its requests.

@@ -15,8 +15,8 @@ function(ck_tile_fmha_fwd_get_source_compile_options fwd_blob_name out_var)
     list(APPEND compile_options -mllvm -amdgpu-expert-scheduling-mode)
   endif()
   # Same scheduling mode for the paged-KV counterpart (qr_pagedkv_tdm_sched),
-  # which currently only ships the hdim=128 geometry.
-  if(fwd_blob_name MATCHES "^fmha_fwd_pagedkv_d128_(fp16|bf16)_.*_qr_pagedkv_tdm_sched_.*_gfx125\\.cpp$")
+  # which ships the hdim=64 and hdim=128 geometries.
+  if(fwd_blob_name MATCHES "^fmha_fwd_pagedkv_d(64|128)_(fp16|bf16)_.*_qr_pagedkv_tdm_sched_.*_gfx125\\.cpp$")
     list(APPEND compile_options -mllvm -amdgpu-expert-scheduling-mode)
   endif()
   # Break large PHIs so blockscale and non-MX D64 keep the loop-carried K group in dwords.

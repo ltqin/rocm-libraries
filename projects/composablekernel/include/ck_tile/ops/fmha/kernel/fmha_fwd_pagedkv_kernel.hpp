@@ -1420,9 +1420,11 @@ struct FmhaFwdPagedKVKernel
                 static_assert(kIsPagedKV,
                               "qr_pagedkv_tdm_sched is only reachable with paged kv kargs");
                 // The async O store, the expert-scheduling flag rule and kUseDoubleKVLdsBuffer of
-                // the paged problem are set up for this geometry only.
-                static_assert(FmhaPipeline::kQKHeaddim == 128 && FmhaPipeline::kN1 == 128,
-                              "qr_pagedkv_tdm_sched is set up for the D128 / V128 geometry");
+                // the paged problem are set up for these geometries only.
+                static_assert((FmhaPipeline::kQKHeaddim == 128 && FmhaPipeline::kN1 == 128) ||
+                                  (FmhaPipeline::kQKHeaddim == 64 && FmhaPipeline::kN1 == 64),
+                              "qr_pagedkv_tdm_sched is set up for the D64 / V64 and D128 / V128 "
+                              "geometries");
 
                 // K/V go through TdmPageTrackers over unpadded per-page views (the TDM box
                 // clamp zero-fills past a view). The pipeline takes no kv_l2p_offset; the

@@ -692,8 +692,13 @@ class KernelComponentFactoryGfx125(KernelComponentFactoryBase):
     # Geometries qr_pagedkv_tdm_sched is instantiated for, keyed by (hdim, hdim_v).
     # Field order: bm0, bn0, bk0, bn1, bk1, bk0blocklength, ...
     _QR_PAGEDKV_TDM_SCHED_TILES = {
+        (64, 64): FmhaFwdTileSize(128, 128, 32, 64, 32, 64, 4, 1, 1, 4, 1, 1, 16, 16, 32, 16, 16, 32, 3),
         (128, 128): FmhaFwdTileSize(128, 128, 32, 128, 32, 128, 4, 1, 1, 4, 1, 1, 16, 16, 32, 16, 16, 32, 1),
     }  # fmt: skip
+
+    # Head dims without generic qr_pagedkv instances: a request qr_pagedkv_tdm_sched declines
+    # finds no instance here, and the caller falls back to split-KV.
+    _TDM_SCHED_ONLY_HDIMS = (64,)
 
     @staticmethod
     def get_pipelines(dtype, hdim, mask_impl) -> List[FmhaFwdPipeline]:
@@ -713,9 +718,9 @@ class KernelComponentFactoryGfx125(KernelComponentFactoryBase):
     @classmethod
     def get_pipeline_tile(cls, pipeline, hdim, tile) -> Optional[FmhaFwdTileSize]:
         # qr_pagedkv_tdm_sched uses its own tile and only the geometries in the table;
-        # the generic qr_pagedkv instances cover the rest.
+        # the generic qr_pagedkv instances cover the rest, except _TDM_SCHED_ONLY_HDIMS.
         if pipeline.tag != "qr_pagedkv_tdm_sched":
-            return tile
+            return None if hdim in cls._TDM_SCHED_ONLY_HDIMS else tile
         return cls._QR_PAGEDKV_TDM_SCHED_TILES.get((hdim, tile.F_bn1))
 
     @staticmethod
@@ -724,7 +729,7 @@ class KernelComponentFactoryGfx125(KernelComponentFactoryBase):
             return {
                 #                      bm0, bn0, bk0, bn1, bk1,
               # "32":  FmhaFwdTileSize( 64,  64,  16,  32,  32,   32,  4, 1, 1,  4, 1, 1,  16, 16, 16,  16, 16, 32,  -1),
-              # "64":  FmhaFwdTileSize( 64,  64,  32,  64,  32,   64,  4, 1, 1,  4, 1, 1,  16, 16, 16,  16, 16, 32,  -1),
+                "64":  FmhaFwdTileSize( 64,  64,  32,  64,  32,   64,  4, 1, 1,  4, 1, 1,  16, 16, 16,  16, 16, 32,  -1),
                 "128": FmhaFwdTileSize( 64,  64,  32, 128,  32,  128,  4, 1, 1,  4, 1, 1,  16, 16, 32,  16, 16, 32,  -1),
               # "192": FmhaFwdTileSize( 64,  64,  32, 128,  32,  256,  4, 1, 1,  4, 1, 1,  16, 16, 16,  16, 16, 32,  -1),
               # "256": FmhaFwdTileSize( 64,  64,  32, 256,  32,  256,  4, 1, 1,  4, 1, 1,  16, 16, 16,  16, 16, 32,  -1),
