@@ -21,6 +21,9 @@
 #ifndef CK_TILE_FMHA_SINK_TEST_TILE_N
 #define CK_TILE_FMHA_SINK_TEST_TILE_N 128
 #endif
+#ifndef CK_TILE_FMHA_SINK_TEST_TILE_M
+#define CK_TILE_FMHA_SINK_TEST_TILE_M 128
+#endif
 #ifdef CK_TILE_FMHA_SINK_TEST_FP16
 using Data                   = ck_tile::half_t;
 constexpr const char* kDtype = "fp16";
@@ -30,10 +33,11 @@ constexpr const char* kDtype = "bf16";
 #endif
 constexpr int kD  = CK_TILE_FMHA_SINK_TEST_HEAD_DIM;
 constexpr int kN  = CK_TILE_FMHA_SINK_TEST_TILE_N;
+constexpr int kM  = CK_TILE_FMHA_SINK_TEST_TILE_M;
 constexpr int kDv = kD == 64 ? 64 : 128;
-// No D64 instance takes sink tokens in the mask: the kernel does not fit the three-workgroup
-// VGPR budget of the D64 tile without spilling.
-constexpr bool kTokenSinkSupported = kD != 64;
+// The D64 and D128 M64xN256 kernels do not fit their VGPR budgets without spilling when the mask
+// has sink tokens. No generated instance takes them.
+constexpr bool kTokenSinkSupported = kD != 64 && !(kD == 128 && kM == 64 && kN == 256);
 
 void Check(hipError_t rc)
 {
@@ -100,7 +104,7 @@ bool Valid(const Config& c, int q, int k)
 template <bool Mask, bool HasSink, bool Lse>
 void Launch(const Config& c, fmha_fwd_args args)
 {
-    using Base   = typename ck_tile::test::Model<kD, false, Mask, Lse, Data, kN, kDv>::Problem;
+    using Base   = typename ck_tile::test::Model<kD, false, Mask, Lse, Data, kN, kDv, kM>::Problem;
     using Traits = ck_tile::TileFmhaTraits<true,
                                            true,
                                            true,
@@ -162,14 +166,16 @@ void Launch(const Config& c, fmha_fwd_args args)
             EXPECT_FALSE(supported([](fmha_fwd_args& a) { a.hdim_v = kDv / 2; }));
             EXPECT_FALSE(
                 supported([](fmha_fwd_args& a) { a.o_ptr = static_cast<char*>(a.o_ptr) + 2; }));
-            // Limit: 127 * stride_o * 2 + 2 * hdim_v <= 2^32.
-            EXPECT_TRUE(supported([](fmha_fwd_args& a) { a.stride_o = 16909312; }));
-            EXPECT_FALSE(supported([](fmha_fwd_args& a) { a.stride_o = 16909320; }));
+            // Limit: (kM - 1) * stride_o * 2 + 2 * hdim_v <= 2^32, with stride_o a multiple of 8.
+            constexpr ck_tile::index_t kMaxStrideO =
+                ((std::uint64_t{1} << 32) - 2 * kDv) / (2 * (kM - 1)) / 8 * 8;
+            EXPECT_TRUE(supported([](fmha_fwd_args& a) { a.stride_o = kMaxStrideO; }));
+            EXPECT_FALSE(supported([](fmha_fwd_args& a) { a.stride_o = kMaxStrideO + 8; }));
         }
     }
     const bool finite_virtual_sink = args.sink_ptr != nullptr;
-    std::cout << "sink_kernel=qr_tdm_sched dtype=" << kDtype << " dq=" << kD << " n=" << kN
-              << " mask=" << Mask << " token_sink=" << HasSink << " lse=" << Lse
+    std::cout << "sink_kernel=qr_tdm_sched dtype=" << kDtype << " dq=" << kD << " m=" << kM
+              << " n=" << kN << " mask=" << Mask << " token_sink=" << HasSink << " lse=" << Lse
               << " virtual_sink=" << finite_virtual_sink << " occupancy=" << Kernel::kBlockPerCu
               << " grid=" << grids.x << ',' << grids.y << ',' << grids.z
               << " folded_scale=" << kargs.scale_s << '\n';
@@ -200,7 +206,7 @@ template <bool Mask, bool HasSink>
 void SelectLse(const Config& c, const fmha_fwd_args& args)
 {
     if constexpr(HasSink && !kTokenSinkSupported)
-        throw std::invalid_argument("sink tokens are not supported for this head dim");
+        throw std::invalid_argument("sink tokens are not supported for this tile");
     else if(c.lse)
         Launch<Mask, HasSink, true>(c, args);
     else
@@ -407,7 +413,7 @@ TEST_P(QrTdmSchedSink, DirectPaddedBatch)
     auto config                  = kSinkCases[case_index].config;
     config.lse                   = lse;
     if(config.has_sink && !kTokenSinkSupported)
-        GTEST_SKIP() << "sink tokens are not supported for this head dim";
+        GTEST_SKIP() << "sink tokens are not supported for this tile";
     SCOPED_TRACE(kSinkCases[case_index].name);
     EXPECT_EQ(CheckSink(config), 0);
 }

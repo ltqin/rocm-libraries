@@ -745,8 +745,6 @@ class KernelComponentFactoryGfx125(KernelComponentFactoryBase):
     # Head dims without generic qr_pagedkv instances: a request qr_pagedkv_tdm_sched declines
     # finds no instance here, and the caller falls back to split-KV.
     _TDM_SCHED_ONLY_HDIMS = (64,)
-    # Head dims with qr_pagedkv_tdm_sched instances for a per-head sink logit.
-    _TDM_SCHED_SINK_HDIMS = (64,)
 
     @staticmethod
     def get_pipelines(dtype, hdim, mask_impl) -> List[FmhaFwdPipeline]:
@@ -755,8 +753,9 @@ class KernelComponentFactoryGfx125(KernelComponentFactoryBase):
         # first: the generated API checks traits in list order.
         pipelines = []
         if dtype in ["fp16", "bf16"]:
-            sinks = ["f", "t"] if hdim in KernelComponentFactoryGfx125._TDM_SCHED_SINK_HDIMS else ["f"]  # fmt: skip
-            for mask, sink in itertools.product(get_mask_map(mask_impl).keys(), sinks):
+            for mask, sink in itertools.product(
+                get_mask_map(mask_impl).keys(), ["f", "t"]
+            ):
                 # Only skpad "t": its dispatch check always passes, and in this pipeline
                 # kPadSeqLenK only adds the edge-tile mask test and the empty-range early exit.
                 pipelines.append(FmhaFwdPipeline("qr_pagedkv_tdm_sched", "row", "t", "t", "f", "f", "f", "no", "f", "t", "f", mask, "f", sink))  # fmt: skip

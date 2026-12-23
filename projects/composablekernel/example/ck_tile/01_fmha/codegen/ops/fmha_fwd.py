@@ -2104,8 +2104,8 @@ GFX125_D192_N128_CONSTRAINT = CppConstraint(
 # prefill (16 or 8 query heads per KV head, 32-64 sequences of 128-256 rows, prefix
 # 0-71K keys, BF16) it takes 0.77-0.92x pingpong's time with clang 24 and clang 23, so
 # sched_seqlen_q below does not yield group mode to pingpong; group-mode calls that
-# qr_tdm_sched rejects (bias, sink, unaligned O or padded head dims) still fall through
-# to pingpong here.
+# qr_tdm_sched rejects (bias, sink tokens, LSE with a sink logit, unaligned O or padded
+# head dims) still fall through to pingpong here.
 GFX125_QR_TDM_PINGPONG_RANGE = (
     "a.max_seqlen_q < 640"
     " && a.batch * a.nhead_q >= 2 * static_cast<ck_tile::index_t>(num_cus)"
@@ -2378,9 +2378,6 @@ class KernelComponentFactoryGfx125(CompatibilityRuleFactory):
 
     # Pipelines whose tiles carry F_pipeline_tag (see check_tile_owner).
     _PIPELINES_WITH_OWN_TILES = ("qr_tdm_pingpong",)
-
-    # Head dims with qr_tdm_sched instances for a per-head sink logit.
-    _QR_TDM_SCHED_SINK_HDIMS = (64,)
 
     # Define scheduled tiles and their default runtime constraints once.
     # Codegen inventory and pipeline compatibility share these entries.
@@ -2790,10 +2787,13 @@ class KernelComponentFactoryGfx125(CompatibilityRuleFactory):
                 return False
 
             if problem_ctx.hdim == 128 and kernel_ctx.tile.F_bm0 == 256:
-                # M256xN128 serves unmasked Dense and top-left/bottom-right Causal/wide-SWA
-                # (qr_tdm_sched is only emitted with F_sink == "f"); generic-window (mg) traits
-                # cannot match mask_top_left/bottom_right.
-                if kernel_ctx.pipeline.F_mask not in ("no", "s_no", "causal", "s_mask"):
+                # M256xN128 serves unmasked Dense and top-left/bottom-right Causal/wide-SWA;
+                # generic-window (mg) traits cannot match mask_top_left/bottom_right. Its main
+                # loop takes no sink logit.
+                if (
+                    kernel_ctx.pipeline.F_mask not in ("no", "s_no", "causal", "s_mask")
+                    or kernel_ctx.pipeline.F_sink == "t"
+                ):
                     return False
 
             # Group lengths live in device memory, so dispatch cannot prove all
@@ -3071,8 +3071,7 @@ class KernelComponentFactoryGfx125(CompatibilityRuleFactory):
                 # Sink instances serve a sink_ptr logit; mask sink tokens stay on qr_tdm.
                 for mask, (lse, sink) in itertools.product(
                     get_mask_map(mask_impl).keys(),
-                    [("t", "f"), ("f", "f")]
-                    + ([("f", "t")] if hdim in cls._QR_TDM_SCHED_SINK_HDIMS else []),
+                    [("t", "f"), ("f", "f"), ("f", "t")],
                 ):
                     head_pad = "f" if hdim == 64 else "t"
                     mask_sched_constraint = sched_constraint & CppConstraint(
