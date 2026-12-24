@@ -18,6 +18,10 @@ auto create_args(int argc, char* argv[])
         .insert("page_size", "64", "tokens per KV page")
         .insert("scale_s", "0", "softmax scale, 0 for 1/sqrt(192)")
         .insert("causal", "1", "query i of n sees the first s_k - n + i + 1 tokens")
+        .insert("lse", "1", "0: no LSE output, 1: store the LSE")
+        .insert("num_splits", "0", "KV splits per sequence, 0 lets the library choose")
+        .insert("warmup", "5", "number of launches before the timed ones")
+        .insert("repeat", "20", "number of timed launches")
         .insert("seed", "11939", "random seed")
         .insert("data_dir",
                 "",
@@ -63,6 +67,31 @@ int main(int argc, char* argv[])
               << ", total_q:" << problem.total_q() << ", max_s_k:" << problem.max_seqlen_k()
               << ", page_size:" << problem.page_size << ", causal:" << problem.causal << std::endl;
 
+    auto o_host   = problem.make_o();
+    auto lse_host = problem.make_lse();
+    const ck_tile::stream_config config{nullptr,
+                                        true,
+                                        /* log_level = */ 0,
+                                        arg_parser.get_int("warmup"),
+                                        arg_parser.get_int("repeat"),
+                                        true};
+    const bool has_lse = arg_parser.get_bool("lse");
+    const auto run     = run_mla_decode(
+        problem, arg_parser.get_int("num_splits"), has_lse, config, o_host, lse_host);
+    if(run.time_ms < 0)
+        std::cout << "not supported yet: " << run.reason << std::endl;
+    else
+    {
+        // KV read once per sequence; two flops per QK and PV multiply-add
+        const double tokens = problem.total_seqlen_k();
+        const double gb     = tokens * kMlaHdimQK * 2 * 1e-9;
+        const double gflop =
+            tokens * problem.nhead * problem.max_seqlen_q() * (kMlaHdimQK + kMlaHdimV) * 2 * 1e-9;
+        const double sec = run.time_ms * 1e-3;
+        std::cout << run.time_ms * 1e3 << " us, " << gflop / sec * 1e-3 << " TFlops, "
+                  << gb / sec * 1e-3 << " TB/s KV" << std::endl;
+    }
+
     if(arg_parser.get_int("v") == 0)
         return 0;
 
@@ -70,23 +99,22 @@ int main(int argc, char* argv[])
     auto lse_ref = problem.make_lse();
     problem.run_reference(o_ref, lse_ref);
 
-    bool pass                  = true;
+    bool pass = true;
+    if(run.time_ms >= 0)
+        pass &= check_mla_decode(o_host, lse_host, has_lse, o_ref, lse_ref);
+
     const std::string data_dir = arg_parser.get_str("data_dir");
     if(!data_dir.empty())
     {
-        // rtol is one bf16 ulp: the two may round to neighbouring values
-        auto o_ext = problem.make_o();
+        const bool dumped_lse = read_mla_decode_meta(data_dir).at("has_lse") > 0;
+        auto o_ext            = problem.make_o();
+        auto lse_ext          = problem.make_lse();
         read_mla_decode_file(data_dir + "/o.bin", o_ext.data(), o_ext.get_element_space_size());
-        pass &= ck_tile::check_err(
-            o_ext, o_ref, "Error: dumped O differs from the reference", 8e-3, 4e-3);
-        if(read_mla_decode_meta(data_dir).at("has_lse") > 0)
-        {
-            auto lse_ext = problem.make_lse();
+        if(dumped_lse)
             read_mla_decode_file(
                 data_dir + "/lse.bin", lse_ext.data(), lse_ext.get_element_space_size());
-            pass &= ck_tile::check_err(
-                lse_ext, lse_ref, "Error: dumped LSE differs from the reference", 2e-3, 2e-3);
-        }
+        std::cout << "dumped call:" << std::endl;
+        pass &= check_mla_decode(o_ext, lse_ext, dumped_lse, o_ref, lse_ref);
     }
 
     std::cout << "valid:" << (pass ? "y" : "n") << std::endl;

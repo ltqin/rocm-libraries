@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <map>
 #include <numeric>
 #include <random>
@@ -61,6 +62,14 @@ struct mla_decode_problem
         ck_tile::index_t n = 0;
         for(ck_tile::index_t b = 0; b < batch(); ++b)
             n = std::max(n, seqlen_k(b));
+        return n;
+    }
+
+    int64_t total_seqlen_k() const
+    {
+        int64_t n = 0;
+        for(ck_tile::index_t b = 0; b < batch(); ++b)
+            n += seqlen_k(b);
         return n;
     }
 
@@ -187,4 +196,108 @@ inline mla_decode_problem load_mla_decode_problem(const std::string& dir)
     read_mla_decode_file(dir + "/q.bin", p.q.data(), p.q.get_element_space_size());
     read_mla_decode_file(dir + "/kv.bin", p.kv.data(), p.kv.get_element_space_size());
     return p;
+}
+
+struct mla_decode_run
+{
+    float time_ms               = -1.f; // negative if not supported
+    ck_tile::index_t num_splits = 0;
+    std::string reason;
+};
+
+inline mla_decode_run run_mla_decode(const mla_decode_problem& p,
+                                     ck_tile::index_t num_kv_splits,
+                                     bool has_lse,
+                                     const ck_tile::stream_config& config,
+                                     ck_tile::HostTensor<ck_tile::bf16_t>& o,
+                                     ck_tile::HostTensor<float>& lse)
+{
+    const auto upload = [](ck_tile::DeviceMem& mem, const auto& host) {
+        if(std::size(host) > 0)
+            mem.ToDevice(std::data(host), std::size(host) * sizeof(*std::data(host)));
+    };
+    // DeviceMem rejects a size of 0
+    const auto bytes = [](const auto& host) {
+        return std::max<std::size_t>(std::size(host) * sizeof(*std::data(host)), 4);
+    };
+    ck_tile::DeviceMem q(bytes(p.q));
+    ck_tile::DeviceMem kv(bytes(p.kv));
+    ck_tile::DeviceMem qo_indptr(bytes(p.qo_indptr));
+    ck_tile::DeviceMem kv_indptr(bytes(p.kv_indptr));
+    ck_tile::DeviceMem kv_indices(bytes(p.kv_indices));
+    ck_tile::DeviceMem last_lens(bytes(p.kv_last_page_lens));
+    upload(q, p.q);
+    upload(kv, p.kv);
+    upload(qo_indptr, p.qo_indptr);
+    upload(kv_indptr, p.kv_indptr);
+    upload(kv_indices, p.kv_indices);
+    upload(last_lens, p.kv_last_page_lens);
+    ck_tile::DeviceMem o_dev(o.get_element_space_size_in_bytes());
+    ck_tile::DeviceMem lse_dev(lse.get_element_space_size_in_bytes());
+    // a row the kernel leaves out keeps NaN
+    o_dev.SetValue<uint16_t>(0x7fff);
+    lse_dev.SetValue<uint32_t>(0x7fffffff);
+
+    mla_decode_args args{};
+    args.q_ptr             = q.GetDeviceBuffer();
+    args.kv_ptr            = kv.GetDeviceBuffer();
+    args.o_ptr             = o_dev.GetDeviceBuffer();
+    args.lse_ptr           = has_lse ? lse_dev.GetDeviceBuffer() : nullptr;
+    args.qo_indptr         = static_cast<const int32_t*>(qo_indptr.GetDeviceBuffer());
+    args.kv_indptr         = static_cast<const int32_t*>(kv_indptr.GetDeviceBuffer());
+    args.kv_indices        = static_cast<const int32_t*>(kv_indices.GetDeviceBuffer());
+    args.kv_last_page_lens = static_cast<const int32_t*>(last_lens.GetDeviceBuffer());
+    args.batch             = p.batch();
+    args.total_q           = p.total_q();
+    args.nhead             = p.nhead;
+    args.max_seqlen_q      = p.max_seqlen_q();
+    args.page_size         = p.page_size;
+    args.num_kv_indices    = static_cast<ck_tile::index_t>(p.kv_indices.size());
+    args.max_seqlen_k      = p.max_seqlen_k();
+    args.num_kv_splits     = num_kv_splits;
+    args.sm_scale          = p.sm_scale;
+    args.causal            = p.causal;
+
+    const auto limits = mla_decode_get_limits();
+    mla_decode_run r;
+    r.num_splits = mla_decode_get_num_splits(args, limits);
+
+    const std::size_t workspace_bytes = mla_decode_get_workspace_size(args, limits);
+    ck_tile::DeviceMem workspace(std::max<std::size_t>(workspace_bytes, 4));
+    workspace.SetZero();
+    args.workspace_ptr = workspace.GetDeviceBuffer();
+
+    r.reason = mla_decode_unsupported_reason(args);
+    if(!r.reason.empty())
+        return r;
+    r.time_ms = mla_decode(args, config);
+    o_dev.FromDevice(o.data());
+    if(has_lse)
+        lse_dev.FromDevice(lse.data());
+    return r;
+}
+
+// rtol is one bf16 ulp: O is computed from bf16 P and rounded once more.
+inline bool check_mla_decode(const ck_tile::HostTensor<ck_tile::bf16_t>& o,
+                             const ck_tile::HostTensor<float>& lse,
+                             bool has_lse,
+                             const ck_tile::HostTensor<ck_tile::bf16_t>& o_ref,
+                             const ck_tile::HostTensor<float>& lse_ref)
+{
+    bool pass = ck_tile::check_err(o, o_ref, "Error: O differs from the reference", 8e-3, 4e-3);
+    if(!has_lse)
+        return pass;
+    // check_err takes no infinities
+    for(std::size_t i = 0; i < lse_ref.get_element_space_size(); ++i)
+    {
+        const float x       = lse.data()[i];
+        const float r       = lse_ref.data()[i];
+        const bool same_inf = std::isinf(x) && std::isinf(r) && std::signbit(x) == std::signbit(r);
+        if(same_inf || std::abs(x - r) <= 2e-3f + 2e-3f * std::abs(r))
+            continue;
+        std::cerr << "Error: LSE differs from the reference: [" << i << "] " << x << " != " << r
+                  << std::endl;
+        return false;
+    }
+    return pass;
 }

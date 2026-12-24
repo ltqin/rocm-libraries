@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <string>
 
 // Weight-absorbed MLA attention (DeepSeek, Kimi) over a paged latent KV cache, for decode and
 // speculative decode. The arguments have the names, shapes and meaning of aiter's mla_decode_fwd.
@@ -60,6 +61,9 @@ struct mla_decode_limits
     ck_tile::index_t num_cu;
     ck_tile::index_t max_cluster_size; // see ck_tile::get_max_cluster_size
 };
+
+// of the current device
+mla_decode_limits mla_decode_get_limits();
 
 // Rows (query token, head) of a workgroup's tile and tokens of a page the kernels step by.
 inline constexpr ck_tile::index_t kMlaRowsPerTile       = 16;
@@ -117,3 +121,10 @@ inline std::size_t mla_decode_get_workspace_size(const mla_decode_args& a,
     return rows * (kMlaHdimV * sizeof(ck_tile::bf16_t) + sizeof(float)) +
            tiles * kMlaClusterSplits * sizeof(int32_t);
 }
+
+// Why the kernels cannot run these arguments; empty if they can.
+std::string mla_decode_unsupported_reason(const mla_decode_args& args);
+
+// Launches the kernel. Returns its time in ms if the stream config asks for it, else 0, and -1
+// without launching if the arguments are not supported.
+float mla_decode(const mla_decode_args& args, const ck_tile::stream_config& config);

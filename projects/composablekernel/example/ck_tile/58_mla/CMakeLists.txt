@@ -1,11 +1,28 @@
 # Copyright (c) Advanced Micro Devices, Inc., or its affiliates.
 # SPDX-License-Identifier: MIT
 
-if(NOT GPU_TARGETS MATCHES "gfx125")
+set(MLA_TARGETS ${SUPPORTED_GPU_TARGETS})
+list(FILTER MLA_TARGETS INCLUDE REGEX "^gfx125")
+if(NOT MLA_TARGETS)
   message(DEBUG "Skipping the CK Tile MLA example: its kernels need gfx125x")
   return()
 endif()
 
+set(MLA_DECODE_INSTANCES "tile_mla_decode_instances")
+add_library(${MLA_DECODE_INSTANCES} OBJECT EXCLUDE_FROM_ALL mla_decode.cpp)
+set_source_files_properties(mla_decode.cpp PROPERTIES LANGUAGE HIP)
+set_property(TARGET ${MLA_DECODE_INSTANCES} PROPERTY HIP_ARCHITECTURES ${MLA_TARGETS})
+target_include_directories(${MLA_DECODE_INSTANCES} PUBLIC ${CMAKE_CURRENT_LIST_DIR})
+# exp2 is a single instruction with denormals flushed; 5: the hardware bf16 conversion
+target_compile_options(${MLA_DECODE_INSTANCES} PRIVATE
+  -Wno-float-equal -fgpu-flush-denormals-to-zero -DCK_TILE_FLOAT_TO_BFLOAT16_DEFAULT=5)
+
+option(MLA_RESOURCE_USAGE "emit kernel-resource-usage remarks for the MLA instances" OFF)
+if(MLA_RESOURCE_USAGE)
+  target_compile_options(${MLA_DECODE_INSTANCES} PRIVATE -Rpass-analysis=kernel-resource-usage)
+endif()
+
 set(EXAMPLE_MLA_DECODE "tile_example_mla_decode")
 add_executable(${EXAMPLE_MLA_DECODE} EXCLUDE_FROM_ALL example_mla_decode.cpp)
-target_compile_options(${EXAMPLE_MLA_DECODE} PRIVATE -Wno-undefined-func-template -Wno-float-equal)
+target_link_libraries(${EXAMPLE_MLA_DECODE} PRIVATE ${MLA_DECODE_INSTANCES})
+target_compile_options(${EXAMPLE_MLA_DECODE} PRIVATE -Wno-float-equal)

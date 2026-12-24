@@ -1,0 +1,97 @@
+// Copyright (c) Advanced Micro Devices, Inc., or its affiliates.
+// SPDX-License-Identifier: MIT
+
+// The MLA decode kernels against the CPU reference.
+
+#include "mla_decode_runner.hpp"
+
+#include <gtest/gtest.h>
+
+#include <vector>
+
+namespace {
+
+constexpr float kScale = 0.0721687836f; // 1 / sqrt(192)
+
+void expect_matches_reference(const std::vector<int32_t>& seqlens_k,
+                              int nhead,
+                              int page_size = 64,
+                              bool has_lse  = true,
+                              float scale   = kScale)
+{
+    const auto p = make_mla_decode_problem(
+        std::vector<int32_t>(seqlens_k.size(), 1), seqlens_k, nhead, page_size, scale, true, 17);
+    auto o       = p.make_o();
+    auto lse     = p.make_lse();
+    auto o_ref   = p.make_o();
+    auto lse_ref = p.make_lse();
+
+    const ck_tile::stream_config config{nullptr, false};
+    const auto run = run_mla_decode(p, 0, has_lse, config, o, lse);
+    ASSERT_GE(run.time_ms, 0.f) << run.reason;
+    p.run_reference(o_ref, lse_ref);
+    EXPECT_TRUE(check_mla_decode(o, lse, has_lse, o_ref, lse_ref));
+}
+
+class MlaDecode : public ::testing::Test
+{
+    protected:
+    void SetUp() override
+    {
+        if(!ck_tile::is_gfx125_supported())
+            GTEST_SKIP() << "needs gfx125x";
+    }
+};
+
+} // namespace
+
+// around the ends of a wave's tile (32), of a round of the waves (128) and of the two buffers
+TEST_F(MlaDecode, SequenceLengths)
+{
+    for(int s_k : {1, 2, 31, 32, 33, 63, 64, 65, 127, 128, 129, 255, 256, 257, 300, 1000, 2048})
+    {
+        SCOPED_TRACE(s_k);
+        expect_matches_reference({s_k}, 16);
+    }
+}
+
+TEST_F(MlaDecode, HeadCounts)
+{
+    for(int nhead : {1, 8, 12, 16, 24, 32, 48, 64, 96, 128})
+    {
+        SCOPED_TRACE(nhead);
+        expect_matches_reference({333}, nhead);
+    }
+}
+
+TEST_F(MlaDecode, UnevenBatchWithEmptySequence)
+{
+    expect_matches_reference({0, 1, 63, 1000, 64, 0, 129}, 32);
+}
+
+TEST_F(MlaDecode, PageSizes)
+{
+    for(int page_size : {32, 64, 128, 256})
+    {
+        SCOPED_TRACE(page_size);
+        expect_matches_reference({500, 97}, 16, page_size);
+    }
+}
+
+TEST_F(MlaDecode, WithoutLse) { expect_matches_reference({700, 20}, 64, 64, false); }
+
+// Scores far apart: the row max rises by more than fp32 can hold in O without the rescale.
+TEST_F(MlaDecode, LargeScale) { expect_matches_reference({1024}, 16, 64, true, 4.f); }
+
+TEST_F(MlaDecode, UnsupportedArgumentsAreRejected)
+{
+    const auto expect_rejected = [](const mla_decode_problem& p) {
+        auto o         = p.make_o();
+        auto lse       = p.make_lse();
+        const auto run = run_mla_decode(p, 0, true, ck_tile::stream_config{nullptr, false}, o, lse);
+        EXPECT_LT(run.time_ms, 0.f);
+        EXPECT_FALSE(run.reason.empty());
+    };
+    expect_rejected(make_mla_decode_problem({1}, {100}, 16, 48, kScale, true, 1));
+    expect_rejected(make_mla_decode_problem({1}, {100}, 129, 64, kScale, true, 1));
+}
