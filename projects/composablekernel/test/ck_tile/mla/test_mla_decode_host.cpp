@@ -1,0 +1,198 @@
+// Copyright (c) Advanced Micro Devices, Inc., or its affiliates.
+// SPDX-License-Identifier: MIT
+
+// The host side of MLA decode: the CPU reference the kernels are checked against, and the rules
+// that size a launch.
+
+#include "mla_decode_runner.hpp"
+
+#include <gtest/gtest.h>
+
+#include <cmath>
+#include <limits>
+#include <vector>
+
+namespace {
+
+constexpr float kScale = 0.0721687836f; // 1 / sqrt(192)
+
+struct Result
+{
+    ck_tile::HostTensor<ck_tile::bf16_t> o;
+    ck_tile::HostTensor<float> lse;
+};
+
+Result run(const mla_decode_problem& p)
+{
+    Result r{p.make_o(), p.make_lse()};
+    p.run_reference(r.o, r.lse);
+    return r;
+}
+
+float score(const mla_decode_problem& p, int row, int h, int page, int slot)
+{
+    double s = 0;
+    for(int d = 0; d < kMlaHdimQK; ++d)
+        s += static_cast<double>(ck_tile::type_convert<float>(p.q(row, h, d))) *
+             ck_tile::type_convert<float>(p.kv(page, slot, 0, d));
+    return static_cast<float>(s * p.sm_scale);
+}
+
+mla_decode_args make_args(int batch, int nhead, int seqlen_q, int seqlen_k)
+{
+    mla_decode_args a{};
+    a.batch          = batch;
+    a.total_q        = batch * seqlen_q;
+    a.nhead          = nhead;
+    a.max_seqlen_q   = seqlen_q;
+    a.page_size      = 64;
+    a.num_kv_indices = batch * ck_tile::integer_divide_ceil(seqlen_k, 64);
+    a.max_seqlen_k   = seqlen_k;
+    return a;
+}
+
+constexpr mla_decode_limits kFullDevice{256, 16};
+
+} // namespace
+
+// One visible token has weight 1: O is its latent part and the LSE its score.
+TEST(MlaDecodeReference, SingleTokenIsCopied)
+{
+    const auto p = make_mla_decode_problem({1, 1}, {1, 1}, 3, 64, kScale, true, 1);
+    const auto r = run(p);
+    for(int b = 0; b < 2; ++b)
+        for(int h = 0; h < 3; ++h)
+        {
+            const int page = p.kv_indices[p.kv_indptr[b]];
+            EXPECT_NEAR(r.lse(b, h), score(p, b, h, page, 0), 1e-4f);
+            for(int d = 0; d < kMlaHdimV; ++d)
+                ASSERT_EQ(ck_tile::type_convert<float>(r.o(b, h, d)),
+                          ck_tile::type_convert<float>(p.kv(page, 0, 0, d)));
+        }
+}
+
+// The rope dims score but are no part of V, and the scale is taken as given.
+TEST(MlaDecodeReference, RopeDimsOnlyScore)
+{
+    auto p = make_mla_decode_problem({1}, {2}, 1, 64, 0.5f, true, 2);
+    p.q.SetZero();
+    const int page       = p.kv_indices[0];
+    p.q(0, 0, kMlaHdimV) = ck_tile::type_convert<ck_tile::bf16_t>(2.f);
+    for(int t = 0; t < 2; ++t)
+    {
+        for(int d = 0; d < kMlaHdimQK; ++d)
+            p.kv(page, t, 0, d) = ck_tile::type_convert<ck_tile::bf16_t>(static_cast<float>(t));
+    }
+    const auto r        = run(p);
+    const float e       = std::exp(1.f); // scores 0 and 0.5 * 2 * 1
+    const float o_token = e / (1.f + e);
+    EXPECT_NEAR(ck_tile::type_convert<float>(r.o(0, 0, 0)), o_token, 4e-3f);
+    EXPECT_NEAR(ck_tile::type_convert<float>(r.o(0, 0, kMlaHdimV - 1)), o_token, 4e-3f);
+    EXPECT_NEAR(r.lse(0, 0), std::log(1.f + e), 1e-5f);
+}
+
+// Query i of n sees kv_len - n + i + 1 tokens: the same result as a lone query on that prefix.
+TEST(MlaDecodeReference, CausalQuerySeesItsPrefix)
+{
+    constexpr int kQ = 4, kK = 67, kHead = 2;
+    const auto p = make_mla_decode_problem({kQ}, {kK}, kHead, 16, kScale, true, 3);
+    const auto r = run(p);
+    for(int i = 0; i < kQ; ++i)
+    {
+        const int visible = kK - kQ + i + 1;
+        auto one          = make_mla_decode_problem({1}, {visible}, kHead, 16, kScale, true, 4);
+        one.kv            = p.kv;
+        one.kv_indices.assign(p.kv_indices.begin(), p.kv_indices.begin() + one.kv_indptr[1]);
+        for(int h = 0; h < kHead; ++h)
+            for(int d = 0; d < kMlaHdimQK; ++d)
+                one.q(0, h, d) = p.q(i, h, d);
+        const auto r1 = run(one);
+        for(int h = 0; h < kHead; ++h)
+        {
+            EXPECT_EQ(r.lse(i, h), r1.lse(0, h));
+            for(int d = 0; d < kMlaHdimV; ++d)
+                ASSERT_EQ(ck_tile::type_convert<float>(r.o(i, h, d)),
+                          ck_tile::type_convert<float>(r1.o(0, h, d)));
+        }
+    }
+}
+
+// Without causal every query sees all tokens.
+TEST(MlaDecodeReference, NonCausalQueriesSeeEverything)
+{
+    auto p = make_mla_decode_problem({2}, {40}, 1, 64, kScale, false, 5);
+    for(int d = 0; d < kMlaHdimQK; ++d)
+        p.q(1, 0, d) = p.q(0, 0, d);
+    const auto r = run(p);
+    EXPECT_EQ(r.lse(0, 0), r.lse(1, 0));
+}
+
+// A query without a visible token, whether the KV is empty or causality hides it.
+TEST(MlaDecodeReference, NothingVisibleGivesZeroAndMinusInf)
+{
+    const auto p = make_mla_decode_problem({1, 3, 1}, {0, 2, 5}, 2, 64, kScale, true, 6);
+    const auto r = run(p);
+    for(int row : {0, 1})
+        for(int h = 0; h < 2; ++h)
+        {
+            EXPECT_EQ(r.lse(row, h), -std::numeric_limits<float>::infinity());
+            EXPECT_EQ(ck_tile::type_convert<float>(r.o(row, h, 7)), 0.f);
+        }
+    EXPECT_TRUE(std::isfinite(r.lse(2, 0)));
+    EXPECT_TRUE(std::isfinite(r.lse(4, 0)));
+}
+
+TEST(MlaDecodeSplits, FillTheDevice)
+{
+    // 64 heads are 4 row tiles
+    EXPECT_EQ(mla_decode_get_num_splits(make_args(1, 64, 1, 32768), kFullDevice), 64);
+    EXPECT_EQ(mla_decode_get_num_splits(make_args(8, 64, 1, 8192), kFullDevice), 8);
+    EXPECT_EQ(mla_decode_get_num_splits(make_args(64, 64, 1, 8192), kFullDevice), 1);
+    EXPECT_EQ(mla_decode_get_num_splits(make_args(256, 16, 1, 8192), kFullDevice), 1);
+    EXPECT_EQ(mla_decode_get_num_splits(make_args(1, 16, 1, 1 << 20), kFullDevice), 256);
+}
+
+TEST(MlaDecodeSplits, ShortSequencesAreCutLess)
+{
+    EXPECT_EQ(mla_decode_get_num_splits(make_args(1, 16, 1, 1), kFullDevice), 1);
+    EXPECT_EQ(mla_decode_get_num_splits(make_args(1, 16, 1, 640), kFullDevice), 10);
+}
+
+// Past one cluster only whole clusters can be combined.
+TEST(MlaDecodeSplits, OnlyCombinableCounts)
+{
+    for(int n = 1; n <= 300; ++n)
+    {
+        auto a          = make_args(1, 16, 1, 1 << 20);
+        a.num_kv_splits = n;
+        const int s     = mla_decode_get_num_splits(a, kFullDevice);
+        EXPECT_LE(s, n);
+        EXPECT_LE(s, kMlaClusterSplits * kMlaMaxClusters);
+        EXPECT_TRUE(s <= kMlaClusterSplits || s % kMlaClusterSplits == 0) << n;
+    }
+}
+
+TEST(MlaDecodeSplits, SmallClustersBoundTheCount)
+{
+    const auto a = make_args(1, 16, 1, 1 << 20);
+    EXPECT_EQ(mla_decode_get_num_splits(a, {256, 8}), 8);
+    EXPECT_EQ(mla_decode_get_num_splits(a, {256, 1}), 1);
+}
+
+TEST(MlaDecodeSplits, UnknownLengthUsesTheMean)
+{
+    auto a         = make_args(2, 16, 1, 640);
+    a.max_seqlen_k = 0;
+    EXPECT_EQ(mla_decode_get_num_splits(a, kFullDevice), 10);
+}
+
+TEST(MlaDecodeWorkspace, HoldsPartialsAndCounters)
+{
+    auto a          = make_args(2, 24, 1, 8192);
+    a.num_kv_splits = 1;
+    EXPECT_EQ(mla_decode_get_workspace_size(a, kFullDevice), 0u);
+    // 24 heads take 2 row tiles of 16
+    a.num_kv_splits = 16;
+    EXPECT_EQ(mla_decode_get_workspace_size(a, kFullDevice),
+              std::size_t{2 * 2 * 16 * 16} * (1024 + 4) + 2 * 2 * 16 * 4);
+}
