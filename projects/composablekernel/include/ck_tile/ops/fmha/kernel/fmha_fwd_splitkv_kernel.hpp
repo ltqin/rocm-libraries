@@ -161,6 +161,13 @@ struct FmhaFwdSplitKVKernel
     static_assert(!kClusterCombine ||
                       (kMergeNumHeadGroupsSeqLenQ && !kIsGroupMode && kUsesTdmAffineDramPath),
                   "cluster combine: merged-head batch mode on the gfx1250 TDM pipelines");
+    // Prefill tiles (rows of one Q head) can combine their splits the same way when launched
+    // as one cluster a tile; kargs.prefill_combine.o_ptr selects it at launch.
+    static constexpr bool kPrefillClusterCombine =
+        !kClusterCombine && !kMergeNumHeadGroupsSeqLenQ && !kIsGroupMode && !kIsPagedKV &&
+        kUsesTdmAffineDramPath && kPadSeqLenQ && !kPadHeadDimV &&
+        std::is_same_v<ODataType, OaccDataType> && sizeof(QDataType) == 2 &&
+        FmhaPipeline::kM0 >= 64 && FmhaPipeline::kN1 <= 128;
     // splits one cluster combines; a cluster holds at most 16 workgroups
     static constexpr index_t kMaxClusterSplits = 16;
     // the combine of the splits of a tile by the workgroups of its cluster(s); kBlockSize is the
@@ -383,6 +390,17 @@ struct FmhaFwdSplitKVKernel
         ck_tile::index_t counter_heads = 0;
     };
 
+    struct PrefillCombineKargs
+    {
+        void* o_ptr                       = nullptr;
+        void* lse_ptr                     = nullptr; // optional
+        ck_tile::index_t stride_o         = 0;
+        ck_tile::index_t nhead_stride_o   = 0;
+        ck_tile::index_t batch_stride_o   = 0;
+        ck_tile::index_t nhead_stride_lse = 0;
+        ck_tile::index_t batch_stride_lse = 0;
+    };
+
     struct BatchModeKargs
         : CommonKargs,
           std::conditional_t<BiasEnum == BlockAttentionBiasEnum::ELEMENTWISE_BIAS,
@@ -407,6 +425,8 @@ struct FmhaFwdSplitKVKernel
         ck_tile::index_t batch_stride_o_acc;
 
         std::conditional_t<kClusterCombine, ClusterCombineKargs, EmptyKargs<6>> combine = {};
+        std::conditional_t<kPrefillClusterCombine, PrefillCombineKargs, EmptyKargs<7>>
+            prefill_combine = {};
         // divisions by seqlen_q (the merged-row views) and by num_splits (the grid's x), set up
         // by MakeKargs: computed on the device the magic numbers are a 64-bit division
         mdiv2 seqlen_q_mdiv   = {};
@@ -1795,6 +1815,52 @@ struct FmhaFwdSplitKVKernel
                                                kargs.num_splits,
                                                kargs.nhead_ratio_qk,
                                                kargs.hdim_v);
+                return;
+            }
+        }
+
+        if constexpr(kPrefillClusterCombine)
+        {
+            if(kargs.prefill_combine.o_ptr != nullptr)
+            {
+                using Combiner = BlockFmhaSplitKVClusterCombine<OaccDataType,
+                                                                QDataType,
+                                                                LSEDataType,
+                                                                FmhaPipeline::kM0,
+                                                                kBlockSize>;
+                // the partial in the output's type, in the leading bytes of the split's rows
+                auto part_window = make_tile_window(
+                    make_o_acc_dram(reinterpret_cast<QDataType*>(o_acc_ptr),
+                                    number<FmhaPipeline::kAlignmentOacc>{}),
+                    make_tuple(number<FmhaPipeline::kM0>{}, number<FmhaPipeline::kN1>{}),
+                    {i_m0, i_n1});
+                store_tile(part_window, cast_tile<QDataType>(o_acc_tile));
+
+                const typename Combiner::Partials parts{
+                    reinterpret_cast<OaccDataType*>(o_acc_ptr) -
+                        static_cast<long_index_t>(i_split) * kargs.split_stride_o_acc,
+                    reinterpret_cast<LSEDataType*>(kargs.lse_acc_ptr) +
+                        static_cast<long_index_t>(i_nhead) * kargs.nhead_stride_lse_acc +
+                        batch_offset_lse_acc,
+                    kargs.stride_o_acc,
+                    1,
+                    kargs.split_stride_o_acc,
+                    kargs.split_stride_lse_acc};
+                const typename Combiner::Output out{
+                    reinterpret_cast<QDataType*>(kargs.prefill_combine.o_ptr) +
+                        static_cast<long_index_t>(i_nhead) * kargs.prefill_combine.nhead_stride_o +
+                        static_cast<long_index_t>(i_batch) * kargs.prefill_combine.batch_stride_o,
+                    kargs.prefill_combine.lse_ptr == nullptr
+                        ? nullptr
+                        : reinterpret_cast<LSEDataType*>(kargs.prefill_combine.lse_ptr) +
+                              static_cast<long_index_t>(i_nhead) *
+                                  kargs.prefill_combine.nhead_stride_lse +
+                              static_cast<long_index_t>(i_batch) *
+                                  kargs.prefill_combine.batch_stride_lse,
+                    kargs.prefill_combine.stride_o,
+                    1};
+                Combiner::CombineTile(
+                    parts, out, i_m0, i_split, kargs.num_splits, kargs.seqlen_q, kargs.hdim_v);
                 return;
             }
         }

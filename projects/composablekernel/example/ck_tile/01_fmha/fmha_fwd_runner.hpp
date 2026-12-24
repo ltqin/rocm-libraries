@@ -207,6 +207,35 @@ int override_num_splits_if_necessary(int batch,
     return num_splits;
 }
 
+// Splits of a gfx125 fp16 / bf16 D64 prefill on qr_tdm_sched, whose splits combine in one workgroup
+// cluster a query tile: up to two workgroups per CU with three 64-key tiles or more a split. Two
+// splits do not pay for the combine.
+inline int sched_prefill_num_splits(
+    int num_heads, int seqlen_q, int seqlen_k, const mask_info& mask, int num_cus, int max_cluster)
+{
+    constexpr int kM0              = 128;
+    constexpr int kMinKeysPerSplit = 192;
+    constexpr int kMinSplits       = 4;
+
+    // keys the rows of a query tile attend to on average
+    int num_keys = seqlen_k;
+    if(mask.type != mask_enum::no_mask)
+    {
+        if(mask.left >= 0 && mask.right >= 0)
+            num_keys = std::min(seqlen_k, mask.left + mask.right + kM0);
+        else if(mask.left < 0 && mask.right == 0)
+            num_keys = mask.type == mask_enum::mask_top_left ? std::min(seqlen_k, seqlen_q / 2)
+                                                             : seqlen_k - seqlen_q / 2;
+    }
+    const int num_blocks = num_heads * ck_tile::integer_divide_ceil(seqlen_q, kM0);
+    const int limit =
+        std::min({max_cluster, 2 * num_cus / num_blocks, num_keys / kMinKeysPerSplit});
+    int num_splits = 1;
+    while(2 * num_splits <= limit)
+        num_splits *= 2;
+    return num_splits < kMinSplits ? 1 : num_splits;
+}
+
 template <typename SMPLComputeDataType>
 void copy_attention_scores_with_sink(const ck_tile::HostTensor<SMPLComputeDataType>& s_host_ref,
                                      const ck_tile::HostTensor<SMPLComputeDataType>& sink_host,
@@ -1250,6 +1279,23 @@ fwd_result fmha_fwd_run(mode_enum mode,
                                                                : long_splits;
             else if(num_splits <= max_cluster)
                 num_splits = std::max(num_splits, short_splits);
+        }
+        // the calls of the qr_tdm_sched split-KV instances
+        if(tdm && data_type != "fp8bf16" && hdim_q == 64 && hdim_v == 64 &&
+           mode == mode_enum::batch && 1 < max_seqlen_q && bias.type == bias_enum::no_bias &&
+           mask.sink == 0 && logits_soft_cap <= 0.f && page_block_size == 0 && p_drop == 0.0f &&
+           1 < max_cluster)
+        {
+            hipDeviceProp_t props{};
+            int device = 0;
+            if(hipGetDevice(&device) == hipSuccess &&
+               hipGetDeviceProperties(&props, device) == hipSuccess)
+                num_splits = sched_prefill_num_splits(batch * nhead,
+                                                      max_seqlen_q,
+                                                      max_seqlen_k,
+                                                      mask,
+                                                      props.multiProcessorCount,
+                                                      max_cluster);
         }
     }
     if(128 < num_splits)

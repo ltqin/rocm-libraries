@@ -45,6 +45,7 @@ SPLITKV_PIPELINES_TAG = [
     "qr_tdm",
     "qr_tdm_pingpong",
     "qr_tdm_decode_pagedkv",
+    "qr_tdm_sched",
 ]
 
 # TDM pipelines merge the q heads of a kv head with a mask too, except with a sink, and are the
@@ -84,6 +85,7 @@ FMHA_FWD_SPLITKV_PIPELINE_MAP = {
     "qr_tdm": "ck_tile::BlockFmhaFwdSplitKVPipelineQRKSVSTdm",
     "qr_tdm_pingpong": "ck_tile::BlockFmhaFwdSplitKVPipelineQRKSVSTdmPingPong",
     "qr_tdm_decode_pagedkv": "ck_tile::BlockFmhaFwdSplitKVPipelineQRKSVSTdmDecodePagedKV",
+    "qr_tdm_sched": "ck_tile::BlockFmhaFwdSplitKVPipelineQRKSVSTdmSched",
 }
 
 FMHA_FWD_SPLITKV_KERNEL_BODY = """
@@ -191,6 +193,24 @@ static int cluster_splits(const fmha_fwd_splitkv_args& a)
 #endif
 }}
 
+// Splits of a prefill tile run() launches as one workgroup cluster that writes the output; 0:
+// the combine kernel takes the splits.
+static int prefill_cluster_splits(const fmha_fwd_splitkv_args& a)
+{{
+#if CK_TILE_ENABLE_CLUSTER_LAUNCH
+    using k_ = fmha_kernel;
+    if(!k_::kPrefillClusterCombine || a.o_ptr == nullptr)
+        return 0;
+    const int max_cluster = std::min<int>(ck_tile::get_max_cluster_size(), k_::kMaxClusterSplits);
+    if(a.num_splits < 2 || max_cluster < a.num_splits)
+        return 0;
+    return a.num_splits;
+#else
+    (void)a;
+    return 0;
+#endif
+}}
+
 static void run(const ck_tile::stream_config& s, fmha_fwd_splitkv_args a)
 {{
     using k_ = fmha_kernel;
@@ -233,6 +253,23 @@ static void run(const ck_tile::stream_config& s, fmha_fwd_splitkv_args a)
         }}
     }}
 #endif
+#if CK_TILE_ENABLE_CLUSTER_LAUNCH
+    if constexpr(k_::kPrefillClusterCombine) {{
+        const int cluster = prefill_cluster_splits(a);
+        if(0 < cluster) {{
+            kargs.prefill_combine.o_ptr            = a.o_ptr;
+            kargs.prefill_combine.lse_ptr          = a.lse_ptr;
+            kargs.prefill_combine.stride_o         = a.stride_o;
+            kargs.prefill_combine.nhead_stride_o   = a.nhead_stride_o;
+            kargs.prefill_combine.batch_stride_o   = a.batch_stride_o;
+            kargs.prefill_combine.nhead_stride_lse = a.nhead_stride_lse;
+            kargs.prefill_combine.batch_stride_lse = a.batch_stride_lse;
+            ck_tile::make_cluster_kernel<kBlockPerCu, attr_>(
+                k_{{}}, dim3(cluster, 1, 1), grids, blocks, 0, kargs)(ck_tile::stream_config{{s.stream_id_}});
+            return;
+        }}
+    }}
+#endif
     ck_tile::make_kernel<kBlockPerCu, attr_>(k_{{}}, grids, blocks, 0, kargs)(ck_tile::stream_config{{s.stream_id_}});
 }}
 }}; // struct instance
@@ -249,7 +286,7 @@ using trait_{F_idx} = fmha_fwd_splitkv_traits_<{F_hdim}, {F_dtype}, {F_mode}, {F
 namespace {{
 template <bool kHasUnevenSplits>
 void run_instance(const ck_tile::stream_config& s, fmha_fwd_splitkv_args a) {{
-    if constexpr ({F_bias} == ck_tile::BlockAttentionBiasEnum::NO_BIAS && (!{F_sink} || {F_merge_sink})
+    if constexpr ({F_never_merges}{F_bias} == ck_tile::BlockAttentionBiasEnum::NO_BIAS && (!{F_sink} || {F_merge_sink})
                   && (std::is_same_v<{F_mask}, ck_tile::SimplifiedGenericAttentionMask<false>>
                       || std::is_same_v<{F_mask}, FmhaMasks::NoMask> || {F_merge_masked})) {{
         // The instances that combine in the kernel also take one q head a kv head as a head
@@ -273,7 +310,7 @@ namespace {{
 // heads must not instantiate the merged kernel)
 template <bool kMerged = true>
 int instance_cluster_splits(const fmha_fwd_splitkv_args& a) {{
-    if constexpr ({F_bias} == ck_tile::BlockAttentionBiasEnum::NO_BIAS && (!{F_sink} || {F_merge_sink})
+    if constexpr ({F_never_merges}{F_bias} == ck_tile::BlockAttentionBiasEnum::NO_BIAS && (!{F_sink} || {F_merge_sink})
                   && (std::is_same_v<{F_mask}, ck_tile::SimplifiedGenericAttentionMask<false>>
                       || std::is_same_v<{F_mask}, FmhaMasks::NoMask> || {F_merge_masked})) {{
         using merged_ = instance</*kHasUnevenSplits=*/true, /*kMergeNumHeadGroupsSeqLenQ=*/kMerged>;
@@ -281,7 +318,7 @@ int instance_cluster_splits(const fmha_fwd_splitkv_args& a) {{
                                     (a.nhead_k == a.nhead_q && merged_::fmha_kernel::kClusterCombine)))
             return merged_::cluster_splits(a);
     }}
-    return 0;
+    return instance</*kHasUnevenSplits=*/true>::prefill_cluster_splits(a);
 }}
 }} // anonymous namespace
 
@@ -589,7 +626,8 @@ class FmhaFwdSplitKVApiTrait:
             assert False
 
     def seqtune(self, max_bm0: int) -> str:
-        if self.bm0 == max_bm0:
+        # the constraint of the gfx125 D64 M128 tile tells it from the M64 one
+        if (self.hdim == 64 and self.arch.name == "gfx125") or self.bm0 == max_bm0:
             return "true/*fall back to largest tile*/"
         else:
             if self.mode == "group":
@@ -972,6 +1010,10 @@ class FmhaFwdSplitKVKernel:
                 and self.F_pipeline.F_sink == "f"
             ],
             F_merge_sink=BOOL_MAP[self.F_pipeline.tag in TDM_PIPELINES_TAG],
+            # qr_tdm_sched is for prefill: it does not merge the q heads of one query token
+            F_never_merges=(
+                "false && " if self.F_pipeline.tag == "qr_tdm_sched" else ""
+            ),
         )
 
     @property
@@ -1189,6 +1231,15 @@ class KernelComponentFactoryGfx117(KernelComponentFactoryGfx12):
     arch = ArchTrait("gfx117")
 
 
+# Prefill calls whose splits qr_tdm_sched combines in one workgroup cluster a query tile (see
+# FmhaFwdSplitKVKernel::kPrefillClusterCombine). qr_tdm_sched takes the sink logit only, not the
+# sink tokens of a window mask.
+GFX125_SPLITKV_SCHED_CONSTRAINT = (
+    "a.max_seqlen_q > 1 && a.o_ptr != nullptr && a.sink_size == 0"
+    " && 2 <= a.num_splits && a.num_splits <= 16"
+)
+
+
 class KernelComponentFactoryGfx125(KernelComponentFactoryBase):
     arch = ArchTrait("gfx125")
 
@@ -1214,6 +1265,9 @@ class KernelComponentFactoryGfx125(KernelComponentFactoryBase):
                 pipelines.append(Pipeline("qr_tdm", "row", "t", "f", "f", "f", logits, bias, "t", squant, pagedkv, sink, mask))  # fmt: skip
                 pipelines.append(Pipeline("qr_tdm", "row", "t", "t", "f", "f", logits, bias, "t", squant, pagedkv, sink, mask))  # fmt: skip
                 pipelines.append(Pipeline("qr_tdm", "row", "t", "t", "t", "t", logits, bias, "t", squant, pagedkv, sink, mask))  # fmt: skip
+            if hdim == 64 and mask_impl == "simplified":
+                for mask, sink in itertools.product(["s_no", "s_mask"], ["f", "t"]):
+                    pipelines.append(Pipeline("qr_tdm_sched", "row", "t", "t", "f", "f", "f", "no", "t", squant, "f", sink, mask))  # fmt: skip
             # No qr fallback: every entry needs hdim % 8 == 0, so other head
             # dims are unsupported here (the prefill api still serves them).
             if hdim == 128:
@@ -1270,7 +1324,8 @@ class KernelComponentFactoryGfx125(KernelComponentFactoryBase):
             return {
                 #                      bm0, bn0, bk0, bn1, bk1,
                 "32" : FmhaFwdTileSize( 64,  64,  32,  32,  32,   64,  4, 1, 1,  4, 1, 1,  16, 16, 32,  16, 16, 32,  -1),
-                "64" : FmhaFwdTileSize( 64,  64,  32,  64,  32,   64,  4, 1, 1,  4, 1, 1,  16, 16, 32,  16, 16, 32,  -1),
+                "64" : [FmhaFwdTileSize(128, 128,  32,  64,  32,   64,  4, 1, 1,  4, 1, 1,  16, 16, 32,  16, 16, 32,   3, CppConstraint(GFX125_SPLITKV_SCHED_CONSTRAINT), "qr_tdm_sched"),
+                        FmhaFwdTileSize(64,  64,  32,  64,  32,   64,  4, 1, 1,  4, 1, 1,  16, 16, 32,  16, 16, 32,  -1)],
                 "128": [FmhaFwdTileSize(16,  64,  32, 128,  32,  128,  1, 4, 1,  1, 4, 1,  16, 16, 32,  16, 16, 32,  -1, CppConstraint(f"{num_rows} <= 16"), "qr_tdm_pingpong"),
                         FmhaFwdTileSize(64,  64,  32, 128,  32,  128,  4, 1, 1,  4, 1, 1,  16, 16, 32,  16, 16, 32,  -1)],
                 "256": FmhaFwdTileSize( 64,  64,  32, 256,  32,  256,  4, 1, 1,  4, 1, 1,  16, 16, 32,  16, 16, 32,  -1),
@@ -1336,10 +1391,14 @@ def get_fwd_splitkv_blobs(
                 if (
                     tile.F_pipeline_tag is not None
                     or pipeline.tag in OWN_TILE_PIPELINES_TAG
+                    or pipeline.tag == "qr_tdm_sched"
                 ):
                     if tile.F_pipeline_tag != pipeline.tag:
                         continue
-                    if mode == "group" or receipt != 0:
+                    # the splits of a tile combine in the kernel in batch mode only
+                    if mode == "group" or (
+                        pipeline.tag in OWN_TILE_PIPELINES_TAG and receipt != 0
+                    ):
                         continue
                     # one 64-token page per tile
                     if pipeline.vectorized and tile.F_bn0 != 64:

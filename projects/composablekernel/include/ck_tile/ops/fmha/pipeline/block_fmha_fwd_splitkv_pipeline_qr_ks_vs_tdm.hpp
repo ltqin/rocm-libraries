@@ -10,6 +10,8 @@
 #include "ck_tile/ops/fmha/pipeline/block_fmha_pipeline_qr_ks_vs_tdm_pingpong.hpp"
 #include "ck_tile/ops/fmha/pipeline/block_fmha_pipeline_qr_ks_vs_tdm_decode_pagedkv.hpp"
 #include "ck_tile/ops/fmha/pipeline/block_fmha_pipeline_qr_ks_vs_tdm_policy.hpp"
+#include "ck_tile/ops/fmha/pipeline/block_fmha_pipeline_qr_ks_vs_tdm_sched.hpp"
+#include "ck_tile/ops/fmha/pipeline/block_fmha_pipeline_qr_ks_vs_tdm_sched_policy.hpp"
 #include "ck_tile/ops/reduce/block/block_reduce.hpp"
 
 namespace ck_tile {
@@ -1228,6 +1230,95 @@ struct BlockFmhaFwdSplitKVPipelineQRKSVSTdmPingPong
             scale_s,
             smem_ptr,
             sink_v);
+    }
+};
+
+// The problem qr_tdm_sched reads for one split of a split-KV problem. The sink logit is the
+// pipeline's virtual sink, so its problem has no sink tokens in the mask.
+template <typename Problem_>
+struct BlockFmhaFwdSplitKVTdmSchedProblem : BlockFmhaFwdSplitKVRangeProblem<Problem_>
+{
+    using FmhaMask =
+        SplitKVAttentionMask<typename Problem_::FmhaMask,
+                             false,
+                             std::conditional_t<Problem_::kIsGroupMode, index_t, SplitCountMdiv>>;
+
+    static constexpr bool kHasSink = false;
+};
+
+// qr_tdm_sched on one split of a split-KV problem, contiguous K and V.
+template <typename Problem_>
+struct BlockFmhaFwdSplitKVPipelineQRKSVSTdmSched
+    : BlockFmhaPipelineQRKSVSTdmSched<
+          BlockFmhaFwdSplitKVTdmSchedProblem<Problem_>,
+          FmhaTdmSchedPolicyFor<BlockFmhaFwdSplitKVTdmSchedProblem<Problem_>>,
+          Problem_::kHasSink>
+{
+    using Base = BlockFmhaPipelineQRKSVSTdmSched<
+        BlockFmhaFwdSplitKVTdmSchedProblem<Problem_>,
+        FmhaTdmSchedPolicyFor<BlockFmhaFwdSplitKVTdmSchedProblem<Problem_>>,
+        Problem_::kHasSink>;
+    using Policy = typename Base::Policy;
+
+    // what FmhaFwdSplitKVKernel reads: the split-KV problem and its mask
+    using Problem  = remove_cvref_t<Problem_>;
+    using FmhaMask = remove_cvref_t<typename Problem::FmhaMask>;
+
+    static_assert(!Problem::kIsPagedKV && !Problem::kMergeNumHeadGroupsSeqLenQ &&
+                      !Problem::kDoFp8StaticQuant,
+                  "qr_tdm_sched split-kv supports neither paged kv, merged heads nor fp8 static "
+                  "quant");
+    static_assert(Base::GetSmemSize() == Policy::GetLdsArenaSize());
+
+    template <typename QDramBlockWindowTmp,
+              typename KDramBlockWindowLengths,
+              typename KPageBlockNavigator,
+              typename VDramBlockWindowLengths,
+              typename VPageBlockNavigator,
+              typename BiasDramBlockWindowTmp,
+              typename LSEaccDramBlockWindowTmp,
+              typename PositionEncoding,
+              typename NumSplits,
+              typename AttentionVariantParams,
+              typename BlockIndices>
+    CK_TILE_HOST_DEVICE auto operator()(const QDramBlockWindowTmp& q_dram_block_window_tmp,
+                                        const KDramBlockWindowLengths& k_dram_block_window_lengths,
+                                        const KPageBlockNavigator& k_page_block_navigator,
+                                        const VDramBlockWindowLengths& v_dram_block_window_lengths,
+                                        const VPageBlockNavigator& v_page_block_navigator,
+                                        const BiasDramBlockWindowTmp& bias_dram_block_window_tmp,
+                                        LSEaccDramBlockWindowTmp& lse_acc_dram_block_window_tmp,
+                                        const NumSplits& num_splits,
+                                        index_t i_split,
+                                        FmhaMask mask,
+                                        PositionEncoding position_encoding,
+                                        float scale_s,
+                                        const typename Base::AttentionVariant&,
+                                        const AttentionVariantParams&,
+                                        const BlockIndices&,
+                                        index_t, // kv_l2p_offset, 0 without paged kv
+                                        void* smem_ptr,
+                                        float sink_v) const
+    {
+        char* const lds = static_cast<char*>(smem_ptr);
+        // without paged kv, each navigator holds one tensor view
+        return Base::operator()(
+            q_dram_block_window_tmp,
+            k_page_block_navigator.make_tile_window(k_dram_block_window_lengths, {0, 0})
+                .at(number<1>{}),
+            v_page_block_navigator.make_tile_window(v_dram_block_window_lengths, {0, 0})
+                .at(number<1>{}),
+            bias_dram_block_window_tmp,
+            lse_acc_dram_block_window_tmp,
+            typename Base::FmhaMask{mask, num_splits, i_split},
+            position_encoding,
+            scale_s,
+            // the combine adds up the splits, so one of them folds the sink logit in
+            i_split == 0 ? sink_v : -numeric<float>::infinity(),
+            lds + Policy::GetLdsOffsetK0(),
+            lds + Policy::GetLdsOffsetK1(),
+            lds + Policy::GetLdsOffsetV0(),
+            lds + Policy::GetLdsOffsetV1());
     }
 };
 

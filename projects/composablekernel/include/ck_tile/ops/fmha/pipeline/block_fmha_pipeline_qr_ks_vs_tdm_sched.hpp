@@ -463,11 +463,18 @@ struct BlockFmhaPipelineQRKSVSTdmSched
     }
 
     // Per-pixel mask with the bounds of each score row formed once (see ApplyRowRangeMask). Sink
-    // tokens keep the per-element predicate. The row ranges follow GetRowRangeUnsigned for both
-    // SimplifiedGenericAttentionMask<true> and GenericAttentionMask<true, IsLocal>.
+    // tokens keep the per-element predicate. The row ranges follow GetRowRangeUnsigned for
+    // SimplifiedGenericAttentionMask<true>, also as seen by one split of split-KV, and
+    // GenericAttentionMask<true, IsLocal>.
     static constexpr bool kRowRangeMask =
         !kHasSink && FmhaMask::IsMasking &&
         (std::is_same_v<FmhaMask, SimplifiedGenericAttentionMask<true>> ||
+         std::is_same_v<
+             FmhaMask,
+             SplitKVAttentionMask<SimplifiedGenericAttentionMask<true>, false, SplitCountMdiv>> ||
+         std::is_same_v<
+             FmhaMask,
+             SplitKVAttentionMask<SimplifiedGenericAttentionMask<true>, false, index_t>> ||
          is_generic_attention_mask_v<FmhaMask>);
 
     // Causal/window mask of one score tile: each row's valid key range is formed once, so every

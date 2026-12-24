@@ -3172,6 +3172,70 @@ TEST_P(SplitKvSinkSoftCap, DataTypeConfig)
         CHECK_SPLITKV_RESULT(result);
 }
 
+// Prefill rows of batch mode: on gfx125 up to 16 splits of a query tile combine in one workgroup
+// cluster, more take the combine kernel. The sink tokens of a window mask need other instances
+// than the sink logit.
+class SplitKvPrefillCombine
+    : public TestWithParam<std::tuple<std::tuple<int, int>, int, bool, int, std::string>>
+{
+};
+
+GTEST_ALLOW_UNINSTANTIATED_PARAMETERIZED_TEST(SplitKvPrefillCombine);
+
+INSTANTIATE_TEST_SUITE_P(TestCkTileFmhaFwd,
+                         SplitKvPrefillCombine,
+                         Combine(SplitKVHDimValues,
+                                 Values(2, 3, 8, 16, 17), // num_splits
+                                 Bool(),                  // lse
+                                 Values(0, 1),            // init_sink
+                                 Values("0", "t", "b", "b:300,0", "b:20,9", "t:127,0,3")));
+
+TEST_P(SplitKvPrefillCombine, DataTypeConfig)
+{
+    auto [hdims, num_splits, lse, init_sink, mask_str] = GetParam();
+    auto [hdim_q, hdim_v]                              = hdims;
+
+    auto result = fmha_fwd_run<DataTypeConfig>(
+        mode_enum::batch,
+        2,      // batch
+        4,      // nhead
+        2,      // nhead_k
+        {257},  // a partial last query tile
+        {2100}, // and key tile
+        hdim_q,
+        hdim_v,
+        0,     // seqlen_knew
+        {-1},  // seqlen_qpads
+        {-1},  // seqlen_kpads
+        {},    // q_eff
+        {},    // kv_eff
+        0,     // rotary_dim
+        true,  // i_perm
+        false, // o_perm
+        0,     // scale_s
+        0.f,   // logits_soft_cap
+        def_is_v_rowmajor,
+        lse,
+        0,     // page_block_size
+        false, // use_cache_batch_idx
+        "n",   // bias
+        0.0f,  // p_drop
+        0,     // drop_seed
+        0,     // drop_offset
+        false, // drop_prefs
+        mask_str,
+        qscale_str,
+        true, // is_rotary_interleaved
+        num_splits,
+        init_method,
+        static_cast<uint32_t>(ck_tile::EnvValue(CK_TILE_ENV(CK_TILE_TEST_SEED))),
+        1, // do_validation, without which this checks nothing
+        init_sink,
+        0, // pack_gqa
+        stream_config);
+    CHECK_SPLITKV_RESULT(result);
+}
+
 // SplitKvSinkSoftCap pins the mode to batch, the page size to 0 and the sink
 // to on, so the rest of what a soft-capped split-kv kernel has to handle --
 // group mode, paged KV, no sink -- had no numerical coverage. The cap is

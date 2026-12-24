@@ -14,6 +14,10 @@ function(ck_tile_fmha_fwd_get_source_compile_options fwd_blob_name out_var)
                   AND CMAKE_HIP_COMPILER_VERSION VERSION_LESS 24)))
     list(APPEND compile_options -mllvm -amdgpu-expert-scheduling-mode)
   endif()
+  # Same scheduling mode for one split of split-KV on qr_tdm_sched.
+  if(fwd_blob_name MATCHES "^fmha_fwd_splitkv_d64_(fp16|bf16)_.*_qr_tdm_sched_.*_gfx125\\.cpp$")
+    list(APPEND compile_options -mllvm -amdgpu-expert-scheduling-mode)
+  endif()
   # Same scheduling mode for the paged-KV counterpart (qr_pagedkv_tdm_sched),
   # which ships the hdim=64 and hdim=128 geometries.
   if(fwd_blob_name MATCHES "^fmha_fwd_pagedkv_d(64|128)_(fp16|bf16)_.*_qr_pagedkv_tdm_sched_.*_gfx125\\.cpp$")

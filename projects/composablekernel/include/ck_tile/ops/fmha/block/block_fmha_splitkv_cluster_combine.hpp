@@ -100,6 +100,107 @@ struct BlockFmhaSplitKVClusterCombine
             combine(number<16>{});
     }
 
+    // One cluster a tile of kM0 query rows (prefill): combines the num_splits (2 .. kMaxShares)
+    // splits of the tile into the output. Workgroup i_split takes ceil(kM0 / num_splits) rows,
+    // kNumThreads / kThreadsPerRow of them a pass.
+    CK_TILE_DEVICE static void CombineTile(const Partials& parts,
+                                           const Output& out,
+                                           index_t i_m0,
+                                           index_t i_split,
+                                           index_t num_splits,
+                                           index_t num_group_rows,
+                                           index_t hdim_v)
+    {
+        cluster_sync_memory();
+        const auto combine = [&](auto n) {
+            CombineRowLoop<decltype(n)::value>(
+                parts, out, i_m0, num_splits, i_split, num_group_rows, hdim_v);
+        };
+        if(num_splits <= 2)
+            combine(number<2>{});
+        else if(num_splits <= 4)
+            combine(number<4>{});
+        else if(num_splits <= 8)
+            combine(number<8>{});
+        else
+            combine(number<16>{});
+    }
+
+    template <index_t kParts>
+    CK_TILE_DEVICE static void CombineRowLoop(const Partials& parts,
+                                              const Output& out,
+                                              index_t i_m0,
+                                              index_t num_parts,
+                                              index_t i_share,
+                                              index_t num_group_rows,
+                                              index_t hdim_v)
+    {
+        constexpr index_t kDims     = kDimsPerThread;
+        constexpr index_t kThreads  = kThreadsPerRow;
+        constexpr index_t kRowSlots = kNumThreads / kThreads;
+        static_assert(kNumThreads % kThreads == 0);
+        static_assert(std::is_same_v<OaccDataType, float> && std::is_same_v<LSEDataType, float>);
+        using OaccVec = ext_vector_t<OaccDataType, kDims>;
+        using PartVec = thread_buffer<FinalODataType, kDims>;
+
+        const index_t num_rows = min(num_group_rows - i_m0, kM0);
+        const index_t rows_per = (kM0 + num_parts - 1) / num_parts;
+        const index_t row0     = i_share * rows_per;
+        const index_t row_end  = min(row0 + rows_per, num_rows);
+        const index_t i_slot   = get_thread_id() / kThreads;
+        const index_t i_d      = (get_thread_id() % kThreads) * kDims;
+        if(i_d >= hdim_v)
+            return;
+        const char* const o_acc = reinterpret_cast<const char*>(parts.o);
+        for(index_t row = row0 + i_slot; row < row_end; row += kRowSlots)
+        {
+            const long_index_t i_row = i_m0 + row;
+            LSEDataType lse[kParts];
+            PartVec part[kParts];
+            static_for<0, kParts, 1>{}([&](auto s) {
+                const long_index_t i_s = min(index_t{s}, num_parts - 1);
+                __builtin_memcpy(&lse[s],
+                                 parts.lse + i_s * parts.split_stride_lse +
+                                     i_row * parts.row_stride_lse,
+                                 sizeof(LSEDataType));
+                __builtin_memcpy(&part[s],
+                                 o_acc +
+                                     (i_s * parts.split_stride_o + i_row * parts.row_stride_o) *
+                                         static_cast<long_index_t>(sizeof(OaccDataType)) +
+                                     i_d * sizeof(FinalODataType),
+                                 sizeof(PartVec));
+            });
+            LSEDataType lse_max = -numeric<LSEDataType>::infinity();
+            static_for<0, kParts, 1>{}([&](auto s) {
+                lse[s]  = s < num_parts ? lse[s] : -numeric<LSEDataType>::infinity();
+                lse_max = max(lse_max, lse[s]);
+            });
+            // a row without keys in any partial is all zeros
+            const bool empty = lse_max == -numeric<LSEDataType>::infinity();
+            LSEDataType sum  = 0;
+            OaccVec acc      = {};
+            static_for<0, kParts, 1>{}([&](auto s) {
+                const LSEDataType w =
+                    empty ? LSEDataType(0)
+                          : ck_tile::exp2((lse[s] - lse_max) * log2e_v<LSEDataType>);
+                sum += w;
+                OaccVec v = {};
+                static_for<0, kDims, 1>{}([&](auto d) {
+                    v[decltype(d)::value] = type_convert<OaccDataType>(part[s][d]);
+                });
+                acc += w * v;
+            });
+            const LSEDataType rcp = empty ? LSEDataType(0) : LSEDataType(1) / sum;
+            FinalODataType o_row[kDims];
+            static_for<0, kDims, 1>{}([&](auto d) {
+                o_row[d] = type_convert<FinalODataType>(acc[decltype(d)::value] * rcp);
+            });
+            __builtin_memcpy(out.o + i_row * out.row_stride_o + i_d, o_row, sizeof(o_row));
+            if(out.lse != nullptr && i_d == 0)
+                out.lse[i_row * out.row_stride_lse] = empty ? lse_max : ck_tile::log(sum) + lse_max;
+        }
+    }
+
     // Several clusters of group_splits splits a tile (num_splits is a multiple of it). A cluster
     // combines its splits into the workspace slot of its first split, at device scope. Split s
     // of every cluster then counts on counters[s], and the one of the last cluster to arrive

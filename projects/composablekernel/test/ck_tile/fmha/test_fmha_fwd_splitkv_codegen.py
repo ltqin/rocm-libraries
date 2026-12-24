@@ -69,5 +69,86 @@ class SplitKvCrossPageTileTest(unittest.TestCase):
         )
 
 
+class SplitKvSchedTest(unittest.TestCase):
+    """The gfx125 D64 prefill tile whose splits combine in one workgroup cluster."""
+
+    def _kernels(self, receipt=0, mask_impl="simplified", dims=(-1,)):
+        return get_fwd_splitkv_blobs(["gfx1250"], "", receipt, mask_impl, list(dims))
+
+    def test_sched_inventory(self):
+        for receipt in (0, 600):
+            sched = [
+                k
+                for k in self._kernels(receipt)
+                if getattr(k.F_pipeline, "tag", None) == "qr_tdm_sched"
+            ]
+            self.assertEqual(
+                sorted(
+                    (k.F_dtype, k.F_pipeline.F_mask, k.F_pipeline.F_sink) for k in sched
+                ),
+                sorted(
+                    (dtype, mask, sink)
+                    for dtype in ("bf16", "fp16")
+                    for mask in ("s_no", "s_mask")
+                    for sink in ("f", "t")
+                ),
+            )
+            for k in sched:
+                self.assertEqual((k.F_hdim, k.F_mode), (64, "batch"))
+                self.assertEqual((k.F_tile.F_bm0, k.F_tile.F_bn0), (128, 128))
+                self.assertEqual(
+                    (
+                        k.F_pipeline.F_logits,
+                        k.F_pipeline.F_bias,
+                        k.F_pipeline.F_lse,
+                        k.F_pipeline.F_pagedkv,
+                    ),
+                    ("f", "no", "t", "f"),
+                )
+
+    def test_sched_is_not_emitted_for_the_generic_mask(self):
+        self.assertFalse(
+            [
+                k
+                for k in self._kernels(mask_impl="generic", dims=(64,))
+                if getattr(k.F_pipeline, "tag", None) == "qr_tdm_sched"
+            ]
+        )
+
+    def test_sched_contract_and_order(self):
+        # Dispatch takes the first hit in emission order, so sched goes ahead of the qr_tdm
+        # entries with the same traits, and leaves them what it does not support: decode, no
+        # output pointer, the sink tokens of a window mask, more splits than a cluster holds.
+        kernels = self._kernels(dims=(64,))
+        for k in kernels:
+            if k.F_pipeline.tag != "qr_tdm_sched":
+                continue
+            constraint = str(k.F_tile.F_constraint)
+            for term in (
+                "a.max_seqlen_q > 1",
+                "a.o_ptr != nullptr",
+                "a.sink_size == 0",
+                "2 <= a.num_splits",
+                "a.num_splits <= 16",
+            ):
+                self.assertIn(term, constraint)
+            trait = get_fwd_splitkv_api_trait(k, bn1comb=32)
+            self.assertIn(constraint, str(trait.constraint))
+            fallback = [
+                i
+                for i, other in enumerate(kernels)
+                if other.F_pipeline.tag == "qr_tdm"
+                and other.F_dtype == k.F_dtype
+                and other.F_mode == "batch"
+                and other.F_pipeline.F_logits == "f"
+                and other.F_pipeline.F_bias == "no"
+                and other.F_pipeline.F_pagedkv == "f"
+                and other.F_pipeline.F_mask == k.F_pipeline.F_mask
+                and other.F_pipeline.F_sink == k.F_pipeline.F_sink
+            ]
+            self.assertTrue(fallback)
+            self.assertLess(kernels.index(k), min(fallback))
+
+
 if __name__ == "__main__":
     unittest.main()

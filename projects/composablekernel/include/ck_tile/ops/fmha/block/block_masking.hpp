@@ -786,6 +786,23 @@ struct SplitKVAttentionMask
             return mask.IsEdgeTile(i_y, i_x, number<TileHeight>{}, number<TileWidth>{});
     }
 
+    // The names and contracts of the mask's own functions, for the scheduled TDM pipeline.
+    template <index_t TileHeight, index_t TileWidth>
+    CK_TILE_HOST_DEVICE constexpr auto IsEdgeTileForValidRows(index_t i_y,
+                                                              index_t i_x,
+                                                              number<TileHeight> h,
+                                                              number<TileWidth> w) const
+    {
+        static_assert(!kMergedRows);
+        return mask.IsEdgeTileForValidRows(i_y, i_x, h, w);
+    }
+
+    CK_TILE_HOST_DEVICE constexpr auto GetRowRangeUnsigned(index_t i_y) const
+    {
+        static_assert(!kMergedRows);
+        return mask.GetRowRangeUnsigned(i_y);
+    }
+
     CK_TILE_HOST_DEVICE constexpr index_t GetXTotal() const { return mask.GetXTotal(); }
 
     private:
