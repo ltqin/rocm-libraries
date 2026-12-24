@@ -9,7 +9,7 @@ namespace ck_tile {
 
 // How the workgroups of a split-KV tile combine the partial results of its splits themselves,
 // for split kernels launched in workgroup clusters (see FmhaFwdSplitKVKernel). seqlen_q is 1, so
-// a row is a Q head of the tile's head group.
+// a row is a Q head of the tile's head group. kThreadsPerRow_ bounds the head dims of a row.
 //
 // A split leaves its O, divided by the row sum and in the output's type FinalODataType, in the
 // leading bytes of its rows of the O workspace, and the LSE of its rows in the LSE workspace.
@@ -23,7 +23,8 @@ template <typename OaccDataType_,
           typename FinalODataType_,
           typename LSEDataType_,
           index_t kM0_,
-          index_t kNumThreads_>
+          index_t kNumThreads_,
+          index_t kThreadsPerRow_ = 16>
 struct BlockFmhaSplitKVClusterCombine
 {
     using OaccDataType   = remove_cvref_t<OaccDataType_>;
@@ -36,7 +37,7 @@ struct BlockFmhaSplitKVClusterCombine
     static constexpr index_t kMaxShares = 16;
     // A row is combined by kThreadsPerRow threads, each with a 16-byte store of kDimsPerThread
     // head dims: a row has kMaxHeadDim head dims at most, a multiple of kDimsPerThread.
-    static constexpr index_t kThreadsPerRow = 16;
+    static constexpr index_t kThreadsPerRow = kThreadsPerRow_;
     static constexpr index_t kDimsPerThread = 16 / sizeof(FinalODataType);
     static constexpr index_t kMaxHeadDim    = kThreadsPerRow * kDimsPerThread;
 

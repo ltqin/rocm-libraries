@@ -88,8 +88,9 @@ int main(int argc, char* argv[])
         const double gflop =
             tokens * problem.nhead * problem.max_seqlen_q() * (kMlaHdimQK + kMlaHdimV) * 2 * 1e-9;
         const double sec = run.time_ms * 1e-3;
-        std::cout << run.time_ms * 1e3 << " us, " << gflop / sec * 1e-3 << " TFlops, "
-                  << gb / sec * 1e-3 << " TB/s KV" << std::endl;
+        std::cout << "splits:" << run.num_splits << ", " << run.time_ms * 1e3 << " us, "
+                  << gflop / sec * 1e-3 << " TFlops, " << gb / sec * 1e-3 << " TB/s KV"
+                  << std::endl;
     }
 
     if(arg_parser.get_int("v") == 0)

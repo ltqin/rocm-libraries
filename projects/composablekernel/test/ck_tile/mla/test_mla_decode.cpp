@@ -15,9 +15,10 @@ constexpr float kScale = 0.0721687836f; // 1 / sqrt(192)
 
 void expect_matches_reference(const std::vector<int32_t>& seqlens_k,
                               int nhead,
-                              int page_size = 64,
-                              bool has_lse  = true,
-                              float scale   = kScale)
+                              int page_size  = 64,
+                              bool has_lse   = true,
+                              float scale    = kScale,
+                              int num_splits = 0)
 {
     const auto p = make_mla_decode_problem(
         std::vector<int32_t>(seqlens_k.size(), 1), seqlens_k, nhead, page_size, scale, true, 17);
@@ -27,7 +28,7 @@ void expect_matches_reference(const std::vector<int32_t>& seqlens_k,
     auto lse_ref = p.make_lse();
 
     const ck_tile::stream_config config{nullptr, false};
-    const auto run = run_mla_decode(p, 0, has_lse, config, o, lse);
+    const auto run = run_mla_decode(p, num_splits, has_lse, config, o, lse);
     ASSERT_GE(run.time_ms, 0.f) << run.reason;
     p.run_reference(o_ref, lse_ref);
     EXPECT_TRUE(check_mla_decode(o, lse, has_lse, o_ref, lse_ref));
@@ -79,6 +80,47 @@ TEST_F(MlaDecode, PageSizes)
 }
 
 TEST_F(MlaDecode, WithoutLse) { expect_matches_reference({700, 20}, 64, 64, false); }
+
+// One split, one cluster, several clusters; counts below 16 pad the combine to a power of two, and
+// 17 is lowered to 16.
+TEST_F(MlaDecode, SplitCounts)
+{
+    for(int n : {1, 2, 3, 4, 5, 8, 9, 15, 16, 17, 32, 48, 64, 128, 256})
+    {
+        SCOPED_TRACE(n);
+        expect_matches_reference({9000}, 24, 64, true, kScale, n);
+    }
+}
+
+// More splits than token tiles: some splits, and whole clusters, have no token.
+TEST_F(MlaDecode, EmptySplits)
+{
+    for(int n : {4, 16, 32, 64})
+    {
+        SCOPED_TRACE(n);
+        expect_matches_reference({0, 1, 40, 700}, 16, 64, true, kScale, n);
+    }
+}
+
+TEST_F(MlaDecode, LargeScaleWithSplits)
+{
+    expect_matches_reference({4096}, 16, 64, true, 4.f, 16);
+    expect_matches_reference({4096}, 16, 64, true, 4.f, 64);
+}
+
+// The counters of the clusters are back at zero after a launch: the workspace is cleared once.
+TEST_F(MlaDecode, RepeatedLaunchesShareTheWorkspace)
+{
+    const auto p = make_mla_decode_problem({1, 1}, {5000, 3000}, 32, 64, kScale, true, 23);
+    auto o       = p.make_o();
+    auto lse     = p.make_lse();
+    auto o_ref   = p.make_o();
+    auto lse_ref = p.make_lse();
+    const ck_tile::stream_config config{nullptr, true, 0, 3, 5};
+    ASSERT_GE(run_mla_decode(p, 32, true, config, o, lse).time_ms, 0.f);
+    p.run_reference(o_ref, lse_ref);
+    EXPECT_TRUE(check_mla_decode(o, lse, true, o_ref, lse_ref));
+}
 
 // Scores far apart: the row max rises by more than fp32 can hold in O without the rescale.
 TEST_F(MlaDecode, LargeScale) { expect_matches_reference({1024}, 16, 64, true, 4.f); }

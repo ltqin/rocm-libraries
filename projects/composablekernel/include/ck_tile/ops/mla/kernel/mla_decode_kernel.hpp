@@ -5,11 +5,15 @@
 
 #include "ck_tile/core.hpp"
 #include "ck_tile/host/kernel_launch.hpp"
+#include "ck_tile/ops/fmha/block/block_fmha_splitkv_cluster_combine.hpp"
 
 namespace ck_tile {
 
 // Weight-absorbed MLA decode over a paged latent KV cache, one query token per sequence.
-// Grid: x the row tiles of a sequence, y the sequences.
+//
+// Grid: x the (row tile, KV split) pairs of a sequence, the splits running fastest, y the
+// sequences. The splits of a row tile leave partial results in a workspace and combine them
+// themselves, so they are launched as one workgroup cluster, or as several of kMaxClusterSplits.
 template <typename Pipeline_>
 struct MlaDecodeKernel
 {
@@ -24,6 +28,31 @@ struct MlaDecodeKernel
     static constexpr index_t kHdimV     = Pipeline::kHdimV;
     static constexpr index_t kHdimQK    = Pipeline::kHdimQK;
 
+    using Combine =
+        BlockFmhaSplitKVClusterCombine<float, ODataType, LSEDataType, kM0, kBlockSize, kHdimV / 8>;
+    static constexpr index_t kMaxClusterSplits = Combine::kMaxShares;
+    static_assert(Combine::kMaxHeadDim == kHdimV);
+
+    // The workspace of a launch: partial O (ODataType, a row in kPartialRow floats), then partial
+    // LSE, both [batch][num_splits][rows], then int32 counters [batch][row
+    // tile][kMaxClusterSplits], which are zero before and after a launch.
+    static constexpr index_t kPartialRow = kHdimV * sizeof(ODataType) / sizeof(float);
+
+    CK_TILE_HOST_DEVICE static constexpr index_t GetPaddedRows(index_t nhead)
+    {
+        return integer_least_multiple(nhead, kM0);
+    }
+
+    CK_TILE_HOST static std::size_t
+    GetWorkspaceSize(index_t batch, index_t nhead, index_t num_splits)
+    {
+        if(num_splits == 1)
+            return 0;
+        const std::size_t tiles = static_cast<std::size_t>(batch) * GetPaddedRows(nhead) / kM0;
+        return tiles * num_splits * kM0 * (kPartialRow + 1) * sizeof(float) +
+               tiles * kMaxClusterSplits * sizeof(int32_t);
+    }
+
     struct Kargs
     {
         const QDataType* q_ptr;   // [total_q, nhead, kHdimQK]
@@ -34,39 +63,21 @@ struct MlaDecodeKernel
         const int32_t* kv_indptr;
         const int32_t* kv_indices;
         const int32_t* kv_last_page_lens;
+        float* workspace; // see GetWorkspaceSize; null with one split
+        index_t batch;
         index_t nhead;
-        index_t page_size; // a multiple of Pipeline::kN0
-        float scale_log2;  // softmax scale * log2(e)
+        index_t page_size;  // a multiple of Pipeline::kN0
+        index_t num_splits; // up to kMaxClusterSplits, or up to that many times kMaxClusterSplits
+        float scale_log2;   // softmax scale * log2(e)
     };
 
-    CK_TILE_HOST static Kargs MakeKargs(const void* q_ptr,
-                                        const void* kv_ptr,
-                                        void* o_ptr,
-                                        void* lse_ptr,
-                                        const int32_t* qo_indptr,
-                                        const int32_t* kv_indptr,
-                                        const int32_t* kv_indices,
-                                        const int32_t* kv_last_page_lens,
-                                        index_t nhead,
-                                        index_t page_size,
-                                        float sm_scale)
+    CK_TILE_HOST static constexpr dim3 GridSize(const Kargs& kargs)
     {
-        return Kargs{static_cast<const QDataType*>(q_ptr),
-                     static_cast<const KVDataType*>(kv_ptr),
-                     static_cast<ODataType*>(o_ptr),
-                     static_cast<LSEDataType*>(lse_ptr),
-                     qo_indptr,
-                     kv_indptr,
-                     kv_indices,
-                     kv_last_page_lens,
-                     nhead,
-                     page_size,
-                     static_cast<float>(sm_scale * C_LOG2E)};
+        return dim3(GetPaddedRows(kargs.nhead) / kM0 * kargs.num_splits, kargs.batch, 1);
     }
-
-    CK_TILE_HOST static constexpr dim3 GridSize(index_t batch, index_t nhead)
+    CK_TILE_HOST static constexpr dim3 ClusterSize(const Kargs& kargs)
     {
-        return dim3(integer_divide_ceil(nhead, kM0), batch, 1);
+        return dim3(min(kargs.num_splits, kMaxClusterSplits), 1, 1);
     }
     CK_TILE_HOST static constexpr dim3 BlockSize() { return dim3(kBlockSize); }
 
@@ -75,7 +86,8 @@ struct MlaDecodeKernel
 #if defined(__gfx125__)
         alignas(256) __shared__ char smem[Pipeline::GetSmemSize()];
 
-        const index_t i_tile  = blockIdx.x;
+        const index_t i_tile  = blockIdx.x / kargs.num_splits;
+        const index_t i_split = blockIdx.x % kargs.num_splits;
         const index_t i_batch = blockIdx.y;
 
         const index_t i_query    = kargs.qo_indptr[i_batch];
@@ -85,16 +97,35 @@ struct MlaDecodeKernel
             num_pages == 0 ? 0
                            : (num_pages - 1) * kargs.page_size + kargs.kv_last_page_lens[i_batch];
 
+        // the splits differ by at most one token tile; with fewer tiles than splits some are empty
+        constexpr index_t kN0    = Pipeline::kN0;
+        const long_index_t tiles = integer_divide_ceil(kv_len, kN0);
+        const auto tokens_before = [&](index_t split) {
+            return min(static_cast<index_t>(tiles * split / kargs.num_splits) * kN0, kv_len);
+        };
         const typename Pipeline::QRows q_rows{kargs.q_ptr + static_cast<long_index_t>(i_query) *
                                                                 kargs.nhead * kHdimQK,
                                               i_tile * kM0,
                                               kargs.nhead};
-        const typename Pipeline::TokenRange range{
-            kargs.kv_ptr, kargs.kv_indices + page_begin, kargs.page_size, 0, kv_len};
+        const typename Pipeline::TokenRange range{kargs.kv_ptr,
+                                                  kargs.kv_indices + page_begin,
+                                                  kargs.page_size,
+                                                  tokens_before(i_split),
+                                                  tokens_before(i_split + 1)};
 
-        const auto r = Pipeline{}(q_rows, range, kargs.scale_log2, smem);
+        const auto result = Pipeline{}(q_rows, range, kargs.scale_log2, smem);
 
-        StoreOutput(kargs, r, i_query, i_tile * kM0);
+        const long_index_t out_row = static_cast<long_index_t>(i_query) * kargs.nhead;
+        const typename Combine::Output out{kargs.o_ptr + out_row * kHdimV,
+                                           kargs.lse_ptr == nullptr ? nullptr
+                                                                    : kargs.lse_ptr + out_row,
+                                           kHdimV,
+                                           1};
+        if(kargs.num_splits == 1)
+            StoreResult(result, out.o, out.lse, i_tile * kM0, kargs.nhead);
+        else
+            CombineSplits(kargs, result, out, i_batch, i_tile, i_split, smem);
+
         // the next owner of the LDS may start with a copy
         lds_flush(smem);
 #else
@@ -103,40 +134,88 @@ struct MlaDecodeKernel
     }
 
 #if defined(__gfx125__)
-    CK_TILE_DEVICE static void StoreOutput(const Kargs& kargs,
-                                           const typename Pipeline::BlockResult& r,
-                                           index_t i_query,
-                                           index_t row_begin)
+    private:
+    using BlockResult = typename Pipeline::BlockResult;
+
+    // The tile's rows from row_begin on; o and lse are those of row 0, lse may be null.
+    CK_TILE_DEVICE static void StoreResult(const BlockResult& result,
+                                           ODataType* o,
+                                           LSEDataType* lse,
+                                           index_t row_begin,
+                                           index_t num_rows)
     {
-        using Result           = remove_cvref_t<decltype(r.o[0])>;
-        constexpr index_t kDim = 8; // dims a lane holds of a step
-        static_assert(sizeof(Result) == kDim * sizeof(float));
+        constexpr index_t kDims  = 8; // that a lane holds of a step
+        constexpr index_t kSteps = BlockResult::kSteps;
+        static_assert(sizeof(result.o[0]) == kDims * sizeof(float));
 
         const index_t lane = get_lane_id();
         const index_t row  = row_begin + (lane & 15);
-        if(row >= kargs.nhead)
+        if(row >= num_rows)
             return;
-        const index_t half = lane >> 4;
-        const long_index_t out_row =
-            static_cast<long_index_t>(i_query) * kargs.nhead + static_cast<long_index_t>(row);
 
-        // without a visible token the row sum is 0 and O is 0
-        const float rcp         = r.row_sum > 0.f ? 1.f / r.row_sum : 0.f;
-        constexpr index_t kStep = remove_cvref_t<decltype(r)>::kSteps;
+        // without a visible token the row sum is 0 and so is O
+        const float rcp = result.row_sum > 0.f ? 1.f / result.row_sum : 0.f;
         ODataType* o_at =
-            kargs.o_ptr + out_row * kHdimV + get_warp_id() * kStep * 2 * kDim + half * kDim;
-        static_for<0, kStep, 1>{}([&](auto i) {
-            thread_buffer<ODataType, kDim> v;
-            static_for<0, kDim, 1>{}(
-                [&](auto j) { v(j) = type_convert<ODataType>(r.o[i][index_t{j}] * rcp); });
-            __builtin_memcpy(o_at + i * 2 * kDim, &v, kDim * sizeof(ODataType));
+            o + row * kHdimV + get_warp_id() * kSteps * 2 * kDims + (lane >> 4) * kDims;
+        static_for<0, kSteps, 1>{}([&](auto i) {
+            thread_buffer<ODataType, kDims> v;
+            static_for<0, kDims, 1>{}(
+                [&](auto j) { v(j) = type_convert<ODataType>(result.o[i][index_t{j}] * rcp); });
+            __builtin_memcpy(o_at + i * 2 * kDims, &v, sizeof(v));
         });
 
-        if(kargs.lse_ptr != nullptr && get_thread_id() < 16)
+        if(lse != nullptr && get_thread_id() < 16)
         {
             constexpr float kLn2 = static_cast<float>(1.0 / C_LOG2E);
-            kargs.lse_ptr[out_row] =
-                r.row_sum > 0.f ? r.row_max * kLn2 + log(r.row_sum) : -numeric<float>::infinity();
+            lse[row] = result.row_sum > 0.f ? result.row_max * kLn2 + log(result.row_sum)
+                                            : -numeric<float>::infinity();
+        }
+    }
+
+    // Leaves the split's partial result in the workspace and, with the other splits of the tile,
+    // combines them into the output.
+    CK_TILE_DEVICE static void CombineSplits(const Kargs& kargs,
+                                             const BlockResult& result,
+                                             const typename Combine::Output& out,
+                                             index_t i_batch,
+                                             index_t i_tile,
+                                             index_t i_split,
+                                             void* smem)
+    {
+        const index_t rows           = GetPaddedRows(kargs.nhead);
+        const long_index_t part_rows = static_cast<long_index_t>(kargs.num_splits) * rows;
+        float* const lse_parts       = kargs.workspace + kargs.batch * part_rows * kPartialRow;
+        const typename Combine::Partials parts{kargs.workspace + i_batch * part_rows * kPartialRow,
+                                               lse_parts + i_batch * part_rows,
+                                               kPartialRow,
+                                               1,
+                                               rows * kPartialRow,
+                                               rows};
+        StoreResult(result,
+                    reinterpret_cast<ODataType*>(parts.o + static_cast<long_index_t>(i_split) *
+                                                               parts.split_stride_o),
+                    parts.lse + static_cast<long_index_t>(i_split) * parts.split_stride_lse,
+                    i_tile * kM0,
+                    kargs.nhead);
+
+        if(kargs.num_splits <= kMaxClusterSplits)
+            Combine::Combine(
+                parts, out, i_tile * kM0, i_split, kargs.num_splits, kargs.nhead, kHdimV);
+        else
+        {
+            int32_t* const counters =
+                reinterpret_cast<int32_t*>(lse_parts + kargs.batch * part_rows) +
+                (static_cast<long_index_t>(i_batch) * (rows / kM0) + i_tile) * kMaxClusterSplits;
+            Combine::CombineClusters(parts,
+                                     out,
+                                     i_tile * kM0,
+                                     i_split,
+                                     kMaxClusterSplits,
+                                     kargs.num_splits,
+                                     kargs.nhead,
+                                     kHdimV,
+                                     counters,
+                                     smem);
         }
     }
 #endif

@@ -32,6 +32,14 @@ mla_decode_limits mla_decode_get_limits()
     return {props.multiProcessorCount, ck_tile::get_max_cluster_size()};
 }
 
+static_assert(kMlaRowsPerTile == Kernel::kM0 && kMlaClusterSplits == Kernel::kMaxClusterSplits);
+
+std::size_t mla_decode_get_workspace_size(const mla_decode_args& a, const mla_decode_limits& limits)
+{
+    return Kernel::GetWorkspaceSize(
+        a.batch, a.nhead * a.max_seqlen_q, mla_decode_get_num_splits(a, limits));
+}
+
 std::string mla_decode_unsupported_reason(const mla_decode_args& a)
 {
     if(!ck_tile::is_gfx125_supported())
@@ -52,19 +60,29 @@ float mla_decode(const mla_decode_args& a, const ck_tile::stream_config& config)
     if(!mla_decode_unsupported_reason(a).empty())
         return -1.f;
 
-    const auto kargs = Kernel::MakeKargs(a.q_ptr,
-                                         a.kv_ptr,
-                                         a.o_ptr,
-                                         a.lse_ptr,
-                                         a.qo_indptr,
-                                         a.kv_indptr,
-                                         a.kv_indices,
-                                         a.kv_last_page_lens,
-                                         a.nhead,
-                                         a.page_size,
-                                         a.sm_scale);
-    return ck_tile::launch_kernel(
-        config,
-        ck_tile::make_kernel<0, Attr>(
-            Kernel{}, Kernel::GridSize(a.batch, a.nhead), Kernel::BlockSize(), 0, kargs));
+    const ck_tile::index_t num_splits = mla_decode_get_num_splits(a, mla_decode_get_limits());
+    if(num_splits > 1 && a.workspace_ptr == nullptr)
+        return -1.f;
+
+    const Kernel::Kargs kargs{static_cast<const ck_tile::bf16_t*>(a.q_ptr),
+                              static_cast<const ck_tile::bf16_t*>(a.kv_ptr),
+                              static_cast<ck_tile::bf16_t*>(a.o_ptr),
+                              static_cast<float*>(a.lse_ptr),
+                              a.qo_indptr,
+                              a.kv_indptr,
+                              a.kv_indices,
+                              a.kv_last_page_lens,
+                              static_cast<float*>(a.workspace_ptr),
+                              a.batch,
+                              a.nhead,
+                              a.page_size,
+                              num_splits,
+                              static_cast<float>(a.sm_scale * C_LOG2E)};
+    return ck_tile::launch_kernel(config,
+                                  ck_tile::make_cluster_kernel<0, Attr>(Kernel{},
+                                                                        Kernel::ClusterSize(kargs),
+                                                                        Kernel::GridSize(kargs),
+                                                                        Kernel::BlockSize(),
+                                                                        0,
+                                                                        kargs));
 }

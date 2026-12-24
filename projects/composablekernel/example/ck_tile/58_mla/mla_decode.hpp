@@ -108,19 +108,9 @@ inline ck_tile::index_t mla_decode_get_num_splits(const mla_decode_args& a,
     return mla_decode_legal_num_splits(n, limits.max_cluster_size);
 }
 
-// The workspace holds, for every (sequence, row tile, split), the partial O in bf16 and the
-// partial LSE in fp32, then kMlaClusterSplits int32 counters per (sequence, row tile).
-inline std::size_t mla_decode_get_workspace_size(const mla_decode_args& a,
-                                                 const mla_decode_limits& limits)
-{
-    const std::size_t splits = mla_decode_get_num_splits(a, limits);
-    if(splits == 1)
-        return 0;
-    const std::size_t tiles = static_cast<std::size_t>(a.batch) * mla_decode_get_num_row_tiles(a);
-    const std::size_t rows  = tiles * kMlaRowsPerTile * splits;
-    return rows * (kMlaHdimV * sizeof(ck_tile::bf16_t) + sizeof(float)) +
-           tiles * kMlaClusterSplits * sizeof(int32_t);
-}
+// Bytes of workspace the call needs, 0 without splits.
+std::size_t mla_decode_get_workspace_size(const mla_decode_args& a,
+                                          const mla_decode_limits& limits);
 
 // Why the kernels cannot run these arguments; empty if they can.
 std::string mla_decode_unsupported_reason(const mla_decode_args& args);
