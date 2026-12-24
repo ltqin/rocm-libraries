@@ -86,6 +86,19 @@ struct MlaDecodeKernel
 #if defined(__gfx125__)
         alignas(256) __shared__ char smem[Pipeline::GetSmemSize()];
 
+        // One wait for all arguments: the compiler loads them next to their uses, each a round trip
+        // of its own.
+        asm volatile("" ::"s"(kargs.num_splits),
+                     "s"(kargs.nhead),
+                     "s"(kargs.page_size),
+                     "s"(kargs.q_ptr),
+                     "s"(kargs.kv_ptr),
+                     "s"(kargs.qo_indptr),
+                     "s"(kargs.kv_indptr),
+                     "s"(kargs.kv_indices),
+                     "s"(kargs.kv_last_page_lens),
+                     "s"(kargs.scale_log2));
+
         const index_t i_tile  = blockIdx.x / kargs.num_splits;
         const index_t i_split = blockIdx.x % kargs.num_splits;
         const index_t i_batch = blockIdx.y;
@@ -93,9 +106,8 @@ struct MlaDecodeKernel
         const index_t i_query    = kargs.qo_indptr[i_batch];
         const index_t page_begin = kargs.kv_indptr[i_batch];
         const index_t num_pages  = kargs.kv_indptr[i_batch + 1] - page_begin;
-        const index_t kv_len =
-            num_pages == 0 ? 0
-                           : (num_pages - 1) * kargs.page_size + kargs.kv_last_page_lens[i_batch];
+        const index_t last_len   = kargs.kv_last_page_lens[i_batch];
+        const index_t kv_len = num_pages == 0 ? 0 : (num_pages - 1) * kargs.page_size + last_len;
 
         // the splits differ by at most one token tile; with fewer tiles than splits some are empty
         constexpr index_t kN0    = Pipeline::kN0;
@@ -148,30 +160,40 @@ struct MlaDecodeKernel
         constexpr index_t kSteps = BlockResult::kSteps;
         static_assert(sizeof(result.group[0].o[0]) == kDims * sizeof(float));
 
-        const index_t lane = get_lane_id();
-        static_for<0, BlockResult::kGroups, 1>{}([&](auto g) {
-            const auto& part  = result.group[g];
-            const index_t row = row_begin + BlockResult::FirstRow(g) + (lane & 15);
-            if(row >= num_rows)
-                return;
+        constexpr index_t kGroups = BlockResult::kGroups;
+        const index_t lane        = get_lane_id();
 
+        // All addresses and values come ahead of the first store: one that had to reuse the address
+        // register of a store before it would wait for that store's address translation.
+        ODataType* o_at[kGroups];
+        thread_buffer<ODataType, kDims> o_out[kGroups][kSteps];
+        LSEDataType lse_out[kGroups];
+        index_t rows[kGroups];
+        static_for<0, kGroups, 1>{}([&](auto g) {
+            const auto& part = result.group[g];
+            rows[g]          = row_begin + BlockResult::FirstRow(g) + (lane & 15);
+            o_at[g] =
+                o + rows[g] * kHdimV + BlockResult::FirstStep() * 2 * kDims + (lane >> 4) * kDims;
             // without a visible token the row sum is 0 and so is O
             const float rcp = part.row_sum > 0.f ? 1.f / part.row_sum : 0.f;
-            ODataType* o_at =
-                o + row * kHdimV + BlockResult::FirstStep() * 2 * kDims + (lane >> 4) * kDims;
             static_for<0, kSteps, 1>{}([&](auto i) {
-                thread_buffer<ODataType, kDims> v;
-                static_for<0, kDims, 1>{}(
-                    [&](auto j) { v(j) = type_convert<ODataType>(part.o[i][index_t{j}] * rcp); });
-                __builtin_memcpy(o_at + i * 2 * kDims, &v, sizeof(v));
+                static_for<0, kDims, 1>{}([&](auto j) {
+                    o_out[g][i](j) = type_convert<ODataType>(part.o[i][index_t{j}] * rcp);
+                });
             });
-
+            constexpr float kLn2 = static_cast<float>(1.0 / C_LOG2E);
+            lse_out[g]           = part.row_sum > 0.f ? part.row_max * kLn2 + log(part.row_sum)
+                                                      : -numeric<float>::infinity();
+        });
+        __builtin_amdgcn_sched_barrier(0);
+        static_for<0, kGroups, 1>{}([&](auto g) {
+            if(rows[g] >= num_rows)
+                return;
+            static_for<0, kSteps, 1>{}([&](auto i) {
+                __builtin_memcpy(o_at[g] + i * 2 * kDims, &o_out[g][i], sizeof(o_out[g][i]));
+            });
             if(lse != nullptr && BlockResult::StoresLse() && lane < 16)
-            {
-                constexpr float kLn2 = static_cast<float>(1.0 / C_LOG2E);
-                lse[row]             = part.row_sum > 0.f ? part.row_max * kLn2 + log(part.row_sum)
-                                                          : -numeric<float>::infinity();
-            }
+                lse[rows[g]] = lse_out[g];
         });
     }
 

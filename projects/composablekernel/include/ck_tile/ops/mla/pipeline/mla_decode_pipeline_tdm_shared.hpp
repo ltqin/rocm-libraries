@@ -97,33 +97,49 @@ struct MlaDecodePipelineTdmShared : MlaDecodeTdmBase<Problem_>
         const auto issue_tile = [&](index_t i_tile) {
             Base::template IssueTokens<16>(next, tile_at(i_tile) + i_wave * kBlockBytes);
         };
-        // Until the wave's part of tile i_tile is in LDS; tiles up to i_tile + 1, and the first
-        // kStages, have been issued.
-        const auto wait_tile = [&](index_t i_tile) {
-            const index_t count = min(num_tiles - 1, max(i_tile + 1, kStages - 1)) - i_tile;
+        const auto wait_transfers = [](index_t in_flight) {
             static_for<0, kStages, 1>{}([&](auto i) {
-                if(count == i)
+                if(in_flight == i)
                     s_wait_tensorcnt<i>();
             });
         };
+        // Until the wave's part of tile i_tile is in LDS; tiles up to i_tile + 1, and the first
+        // kStages - 1, have been issued.
+        const auto wait_tile = [&](index_t i_tile) {
+            wait_transfers(min(num_tiles - 1, max(i_tile + 1, kStages - 2)) - i_tile);
+        };
+
+        // Q comes through the buffer of tile kStages - 1, which is issued in round 1: one copy that
+        // all waves read, instead of a scattered global load by each.
+        const LdsBytes q_lds = tile_at(kStages - 1);
 
         // the LDS can arrive with writes of its last owner still queued
         lds_flush(smem);
-        static_for<0, kStages, 1>{}([&](auto i) {
+        if(i_wave < kGroups)
+        {
+            const index_t row = q_rows.row_begin + i_wave * 16;
+            Base::template IssueRows<16>(q_rows.q + static_cast<long_index_t>(row) * Base::kHdimQK,
+                                         q_rows.num_rows - row,
+                                         q_lds + i_wave * kBlockBytes);
+        }
+        static_for<0, kStages - 1, 1>{}([&](auto i) {
             if(i < num_tiles)
             {
                 issue_tile(i);
                 next.Advance(kN0);
             }
         });
+        wait_transfers(min(num_tiles, kStages - 1));
+        block_sync_lds();
 
         // O and the row sum are relative to 2^row_max; the sum is that of the wave's own tokens.
-        typename Base::QOperand q[kGroups];
+        Operand q[kGroups][kKSteps];
         Result o[kGroups][kSteps];
         float row_max[kGroups];
         float row_sum[kGroups];
         static_for<0, kGroups, 1>{}([&](auto g) {
-            q[g] = Base::LoadQ(q_rows, q_rows.row_begin + g * 16);
+            const LdsBytes q_base = Base::KBase(q_lds + g * kBlockBytes);
+            static_for<0, kKSteps, 1>{}([&](auto i) { q[g][i] = Base::LoadK(q_base, i); });
             static_for<0, kSteps, 1>{}([&](auto d) { o[g][d] = Result{0.f}; });
             row_max[g] = -numeric<float>::infinity();
             row_sum[g] = 0.f;
@@ -168,9 +184,8 @@ struct MlaDecodePipelineTdmShared : MlaDecodeTdmBase<Problem_>
                     constexpr index_t j = i - (kKSteps - kAhead);
                     if constexpr(kHasPV && j >= 0)
                         v.Read(number<j>{}, load_v);
-                    static_for<0, kGroups, 1>{}([&](auto g) {
-                        s[g] = Base::Wmma::wmma_intrinsic(operand, q[g].step[i], s[g]);
-                    });
+                    static_for<0, kGroups, 1>{}(
+                        [&](auto g) { s[g] = Base::Wmma::wmma_intrinsic(operand, q[g][i], s[g]); });
                 });
 
                 if constexpr(!kSteady)
@@ -316,10 +331,7 @@ struct MlaDecodePipelineTdmShared : MlaDecodeTdmBase<Problem_>
             constexpr bool_constant<true> yes{};
             constexpr bool_constant<false> no{};
             run_round(0, yes, no, no);
-            // the transfers of tiles 0 to kStages - 1 were issued above
             index_t i_tile = 1;
-            for(; i_tile < min(num_tiles, kStages - 2); ++i_tile)
-                run_round(i_tile, yes, yes, no);
             for(; i_tile + 2 < num_tiles; ++i_tile)
                 run_round(i_tile, yes, yes, yes);
             for(; i_tile < num_tiles; ++i_tile)

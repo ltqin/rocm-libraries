@@ -231,6 +231,23 @@ struct MlaDecodeTdmBase
         }
     };
 
+    // Copies kRows rows of kHdimQK elements to LDS, kRowPitch apart, those from num_rows on as
+    // zeros.
+    template <index_t kRows>
+    CK_TILE_DEVICE static void IssueRows(const KVDataType* rows, index_t num_rows, LdsBytes lds)
+    {
+        const uint32_t dims[2]    = {kHdimQK, static_cast<uint32_t>(max(min(num_rows, kRows), 0))};
+        const uint64_t strides[2] = {kHdimQK, 0};
+        const uint16_t box[2]     = {kBoxCols, kRows};
+        amd_tdm_load(TDMDescriptor<KVDataType, 2>(
+            rows,
+            reinterpret_cast<void*>(static_cast<uintptr_t>(reinterpret_cast<uint32_t>(lds))),
+            dims,
+            strides,
+            box,
+            TDMConfig{}));
+    }
+
     // Copies the next kRows tokens of the walk to LDS, those past the range as zeros: their V must
     // not reach PV even though their P is 0, since the cache may hold NaN there. They lie in one
     // page.
@@ -239,18 +256,7 @@ struct MlaDecodeTdmBase
     {
         const TokenRange& range = at.range;
         const long_index_t row  = static_cast<long_index_t>(at.page) * range.page_size + at.in_page;
-
-        const uint32_t dims[2]    = {kHdimQK,
-                                     static_cast<uint32_t>(max(min(range.end - at.token, kRows), 0))};
-        const uint64_t strides[2] = {kHdimQK, 0};
-        const uint16_t box[2]     = {kBoxCols, kRows};
-        amd_tdm_load(TDMDescriptor<KVDataType, 2>(
-            range.kv + row * kHdimQK,
-            reinterpret_cast<void*>(static_cast<uintptr_t>(reinterpret_cast<uint32_t>(lds))),
-            dims,
-            strides,
-            box,
-            TDMConfig{}));
+        IssueRows<kRows>(range.kv + row * kHdimQK, range.end - at.token, lds);
     }
 
     // 16 rows of Q from row on, as the operands of QK. Padding rows read the last row and are not
