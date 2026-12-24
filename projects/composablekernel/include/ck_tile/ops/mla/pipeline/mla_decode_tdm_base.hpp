@@ -152,49 +152,62 @@ struct MlaDecodeTdmBase
     // Operands are read kReadAhead WMMAs ahead of the one that takes them.
     static constexpr index_t kReadAhead = 6;
 
-    // The operands of a run of kSteps WMMAs, read by load(i). Begin issues the first reads; Run
-    // calls use(i, operand) in order and keeps kReadAhead reads in flight. The barriers hold the
-    // compiler to that order: it would put every read next to its WMMA.
-    template <index_t kSteps, typename Load>
-    struct OperandStream
+    // The operands in flight of a run of kSteps WMMAs, read by load(i). Read issues one of the
+    // first kReadAhead reads, which can be done while another run ends; Run calls use(i, operand)
+    // in order and keeps the reads ahead. The barriers hold the compiler to that order: it would
+    // put every read next to its WMMA.
+    struct ReadAhead
     {
-        Load load;
-        Operand v[kSteps];
+        Operand v[kReadAhead];
 
-        CK_TILE_DEVICE explicit OperandStream(Load load_) : load(load_) {}
-
-        CK_TILE_DEVICE void Begin()
+        template <index_t I, typename Load>
+        CK_TILE_DEVICE void Read(number<I> i, Load load)
         {
-            static_for<0, min(kReadAhead, kSteps), 1>{}([&](auto i) { v[i] = load(i); });
+            static_assert(I < kReadAhead);
+            v[I] = load(i);
+        }
+        template <typename Load>
+        CK_TILE_DEVICE void Begin(Load load)
+        {
+            static_for<0, kReadAhead, 1>{}([&](auto i) { v[i] = load(i); });
             __builtin_amdgcn_sched_barrier(0);
         }
-        template <typename Use>
-        CK_TILE_DEVICE void Run(Use use)
+        template <index_t kSteps, typename Load, typename Use>
+        CK_TILE_DEVICE void Run(Load load, Use use)
         {
+            static_assert(kSteps >= kReadAhead);
             static_for<0, kSteps, 1>{}([&](auto i) {
+                const Operand operand = v[i % kReadAhead];
                 if constexpr(i + kReadAhead < kSteps)
-                    v[i + kReadAhead] = load(number<i + kReadAhead>{});
+                    v[i % kReadAhead] = load(number<i + kReadAhead>{});
                 __builtin_amdgcn_sched_barrier(0);
-                use(i, v[i]);
+                use(i, operand);
             });
         }
     };
-    template <index_t kSteps, typename Load>
-    CK_TILE_DEVICE static auto MakeOperandStream(Load load)
+
+    // The row max moves only when a tile exceeds it by more than this, in the log2 domain:
+    // rescaling O takes a multiply per output, and P up to 2^kMaxLead does no harm in bf16.
+    static constexpr float kMaxLead = 8.f;
+
+    // The page of a token; of the last one for a token past the range, which has no page.
+    CK_TILE_DEVICE static int32_t LoadPageId(const TokenRange& range, index_t token)
     {
-        return OperandStream<kSteps, Load>{load};
+        // scalar load: the page table is uniform and read-only
+        const index_t i_page = min(token, max(range.end - 1, 0)) / range.page_size;
+        return *reinterpret_cast<const int32_t __attribute__((address_space(4)))*>(
+            reinterpret_cast<uintptr_t>(range.page_ids + i_page));
     }
 
     // Copies kRows tokens of the range from token on to LDS, those past the range as zeros: their V
     // must not reach PV even though their P is 0, since the cache may hold NaN there. They lie in
     // one page.
+    //
+    // page is LoadPageId of the token, which is best read well ahead.
     template <index_t kRows>
-    CK_TILE_DEVICE static void IssueTokens(const TokenRange& range, index_t token, LdsBytes lds)
+    CK_TILE_DEVICE static void
+    IssueTokens(const TokenRange& range, index_t token, int32_t page, LdsBytes lds)
     {
-        // scalar load: the page table is uniform and read-only. Tokens past the range have no page.
-        const index_t i_page = min(token, max(range.end - 1, 0)) / range.page_size;
-        const int32_t page   = *reinterpret_cast<const int32_t __attribute__((address_space(4)))*>(
-            reinterpret_cast<uintptr_t>(range.page_ids + i_page));
         const long_index_t row =
             static_cast<long_index_t>(page) * range.page_size + token % range.page_size;
 
@@ -270,7 +283,7 @@ struct MlaDecodeTdmBase
             tile_max = max(tile_max, SwapHalves(tile_max));
 
             const float gap = tile_max - row_max;
-            if(gap > 0)
+            if(gap > kMaxLead)
             {
                 const float shrink = exp2(-gap);
                 row_max            = tile_max;

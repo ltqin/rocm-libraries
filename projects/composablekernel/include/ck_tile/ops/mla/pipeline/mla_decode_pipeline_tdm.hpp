@@ -81,7 +81,9 @@ struct MlaDecodePipelineTdm : MlaDecodeTdmBase<Problem_>
         // the LDS can arrive with writes of its last owner still queued
         lds_flush(smem);
         if(num_trips > 0)
-            Base::template IssueTokens<kN0>(range, first_token(0), buffer);
+            Base::template IssueTokens<kN0>(
+                range, first_token(0), Base::LoadPageId(range, first_token(0)), buffer);
+        int32_t next_page = Base::LoadPageId(range, first_token(1));
 
         const auto q = Base::LoadQ(q_rows, q_rows.row_begin);
         typename Base::RowState state;
@@ -97,8 +99,11 @@ struct MlaDecodePipelineTdm : MlaDecodeTdmBase<Problem_>
             if(i_trip + 1 < num_trips)
             {
                 lds_flush(smem);
-                Base::template IssueTokens<kN0>(
-                    range, first_token(i_trip + 1), buffer + ((i_trip + 1) % kStages) * kTileBytes);
+                Base::template IssueTokens<kN0>(range,
+                                                first_token(i_trip + 1),
+                                                next_page,
+                                                buffer + ((i_trip + 1) % kStages) * kTileBytes);
+                next_page = Base::LoadPageId(range, first_token(i_trip + 2));
             }
 
             constexpr index_t kBlockBytes = 16 * Base::kRowPitch;
@@ -106,19 +111,24 @@ struct MlaDecodePipelineTdm : MlaDecodeTdmBase<Problem_>
             const LdsBytes v_base         = Base::VBase(tile);
 
             constexpr index_t kKSteps = Base::kKSteps;
-            auto k                    = Base::template MakeOperandStream<2 * kKSteps>([&](auto i) {
+            const auto load_k         = [&](auto i) {
                 return Base::LoadK(k_base + i / kKSteps * kBlockBytes, i % kKSteps);
-            });
-            auto v                    = Base::template MakeOperandStream<kVSteps>(
-                [&](auto i) { return Base::LoadV(v_base, v_base + kBlockBytes, i); });
+            };
+            const auto load_v = [&](auto i) {
+                return Base::LoadV(v_base, v_base + kBlockBytes, i);
+            };
+            typename Base::ReadAhead k;
+            typename Base::ReadAhead v;
 
             Result s[2] = {Result{0.f}, Result{0.f}};
-            k.Begin();
-            k.Run([&](auto i, const Operand& operand) {
+            k.Begin(load_k);
+            k.template Run<2 * kKSteps>(load_k, [&](auto i, const Operand& operand) {
                 constexpr index_t t = i / kKSteps;
+                constexpr index_t j = i - (2 * kKSteps - Base::kReadAhead);
+                if constexpr(j >= 0)
+                    v.Read(number<j>{}, load_v);
                 s[t] = Base::Wmma::wmma_intrinsic(operand, q.step[i % kKSteps], s[t]);
             });
-            v.Begin();
 
             const index_t valid = range.end - first_token(i_trip);
             static_for<0, 2, 1>{}([&](auto t) { s[t] *= scale_log2; });
@@ -127,7 +137,7 @@ struct MlaDecodePipelineTdm : MlaDecodeTdmBase<Problem_>
 
             Operand p[1];
             state.Update(s, p);
-            v.Run([&](auto i, const Operand& operand) {
+            v.template Run<Base::kVSteps>(load_v, [&](auto i, const Operand& operand) {
                 state.o[i] = Base::Wmma::wmma_intrinsic(operand, p[0], state.o[i]);
             });
         }
