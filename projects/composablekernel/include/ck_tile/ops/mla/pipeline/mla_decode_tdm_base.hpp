@@ -5,6 +5,7 @@
 
 #include "ck_tile/core.hpp"
 #include "ck_tile/ops/gemm/warp/warp_gemm_dispatcher.hpp"
+#include "ck_tile/ops/mla/block/mla_decode_lds.hpp"
 #include "ck_tile/ops/mla/pipeline/mla_decode_pipeline_problem.hpp"
 
 namespace ck_tile {
@@ -97,29 +98,21 @@ struct MlaDecodeTdmBase
     using Result  = typename Wmma::CVecType; // float x 8
 
     using HalfOperand = ext_vector_t<int32_t, 4>;
-    // CK_TILE_LDS_ADDR is empty, and a generic pointer made from an LDS offset would not point to
-    // LDS.
     template <typename T>
-    using LdsPtr = __attribute__((address_space(3))) T*;
+    using LdsPtr   = MlaLdsPtr<T>;
+    using LdsBytes = MlaLdsBytes;
 
-    // Reads are written as a base plus a constant, which the DS instructions take as their offset.
-    using LdsBytes = LdsPtr<char>;
-
-    CK_TILE_DEVICE static LdsBytes ToLds(const void* smem)
-    {
-        return reinterpret_cast<LdsBytes>(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(smem)));
-    }
+    CK_TILE_DEVICE static LdsBytes ToLds(const void* smem) { return mla_to_lds(smem); }
 
     template <typename T>
     CK_TILE_DEVICE static T LoadLds(LdsBytes at)
     {
-        return *reinterpret_cast<LdsPtr<const T>>(at);
+        return mla_load_lds<T>(at);
     }
-
     template <typename T>
     CK_TILE_DEVICE static void StoreLds(LdsBytes at, const T& v)
     {
-        *reinterpret_cast<LdsPtr<T>>(at) = v;
+        mla_store_lds(at, v);
     }
 
     CK_TILE_DEVICE static HalfOperand LoadLdsTransposed(LdsBytes at)
@@ -144,9 +137,8 @@ struct MlaDecodeTdmBase
     }
 
     // What a lane reads of a block of 16 tokens in LDS, for step i of K * Q^T and of V * P^T.
-    CK_TILE_DEVICE static LdsBytes KBase(LdsBytes block)
+    CK_TILE_DEVICE static LdsBytes KBase(LdsBytes block, index_t lane)
     {
-        const index_t lane = get_lane_id();
         return block + ((lane & 15) * kRowPitch + (lane >> 4) * 16);
     }
     CK_TILE_DEVICE static Operand LoadK(LdsBytes k_base, index_t i)
@@ -154,10 +146,9 @@ struct MlaDecodeTdmBase
         return Join(LoadLds<HalfOperand>(k_base + i * 64),
                     LoadLds<HalfOperand>(k_base + (i * 64 + 32)));
     }
-    CK_TILE_DEVICE static LdsBytes VBase(LdsBytes block)
+    CK_TILE_DEVICE static LdsBytes VBase(LdsBytes block, index_t lane)
     {
-        const index_t lane = get_lane_id();
-        const index_t row  = lane & 15;
+        const index_t row = lane & 15;
         return block + (((lane >> 4) * 8 + (row & 7)) * kRowPitch + (row >> 3) * 16);
     }
     // of the two blocks of a P operand
@@ -308,16 +299,7 @@ struct MlaDecodeTdmBase
     template <index_t kRows>
     CK_TILE_DEVICE static void IssueRows(const KVDataType* rows, index_t num_rows, LdsBytes lds)
     {
-        const uint32_t dims[2]    = {kHdimQK, static_cast<uint32_t>(max(min(num_rows, kRows), 0))};
-        const uint64_t strides[2] = {kHdimQK, 0};
-        const uint16_t box[2]     = {kBoxCols, kRows};
-        amd_tdm_load(TDMDescriptor<KVDataType, 2>(
-            rows,
-            reinterpret_cast<void*>(static_cast<uintptr_t>(reinterpret_cast<uint32_t>(lds))),
-            dims,
-            strides,
-            box,
-            TDMConfig{}));
+        mla_tdm_load<kBoxCols, kRows>(rows, kHdimQK, num_rows, kHdimQK, lds);
     }
 
     // Copies the block of the walk to LDS, tokens past the range as zeros: their V must not reach
@@ -348,9 +330,9 @@ struct MlaDecodeTdmBase
     }
 
     // The scores a lane holds of 16 tokens, -inf from token valid on.
-    CK_TILE_DEVICE static void MaskScores(Result& s, index_t valid)
+    CK_TILE_DEVICE static void MaskScores(Result& s, index_t valid, index_t lane)
     {
-        const index_t first = (get_lane_id() >> 4) * 8;
+        const index_t first = (lane >> 4) * 8;
         static_for<0, 8, 1>{}([&](auto j) {
             if(first + j >= valid)
                 s[index_t{j}] = -numeric<float>::infinity();

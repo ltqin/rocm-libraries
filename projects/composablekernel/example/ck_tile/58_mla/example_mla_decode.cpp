@@ -22,8 +22,7 @@ auto create_args(int argc, char* argv[])
         .insert(
             "num_splits",
             "0",
-            "KV splits per sequence, 0 lets the library choose, -1 cuts the KV of the whole batch "
-            "into even shares")
+            "KV splits per sequence, 0 lets the library choose, -1 cuts sequences by their length")
         .insert("tile", "0", "rows per tile: 16, 32 or 64, 0 lets the library choose")
         .insert("warmup", "5", "number of launches before the timed ones")
         .insert("repeat", "20", "number of timed launches")

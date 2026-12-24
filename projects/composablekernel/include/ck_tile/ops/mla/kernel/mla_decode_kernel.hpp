@@ -60,20 +60,19 @@ struct MlaDecodeKernel : MlaDecodeKernelBase<Pipeline_>
         const index_t i_batch = blockIdx.y;
         const Sequence seq(kargs, i_batch);
 
-        // the splits differ by at most one token tile; with fewer tiles than splits some are empty
-        constexpr index_t kN0    = Pipeline::kN0;
-        const long_index_t tiles = integer_divide_ceil(seq.kv_len, kN0);
-        const auto tokens_before = [&](index_t split) {
-            return min(static_cast<index_t>(tiles * split / kargs.num_splits) * kN0, seq.kv_len);
-        };
         // a tile past the rows of its sequence only takes part in the combine
         const index_t split_end = i_tile * kM0 < seq.num_rows ? i_split + 1 : i_split;
-        const auto result       = Base::RunTile(
-            kargs, seq, i_tile, tokens_before(i_split), tokens_before(split_end), smem);
+        const auto result       = Base::RunTile(kargs,
+                                          seq,
+                                          i_tile,
+                                          seq.TokensBefore(i_split, kargs.num_splits),
+                                          seq.TokensBefore(split_end, kargs.num_splits),
+                                          get_lane_id(),
+                                          smem);
 
         const auto out = Base::GetOutput(kargs, seq);
         if(kargs.num_splits == 1)
-            Base::StoreResult(result, out.o, out.lse, i_tile * kM0, seq.num_rows);
+            Base::StoreResult(result, out.o, out.lse, i_tile * kM0, seq.num_rows, get_lane_id());
         else
             CombineSplits(kargs, result, out, i_batch, i_tile, i_split, seq.num_rows, smem);
 
@@ -109,12 +108,14 @@ struct MlaDecodeKernel : MlaDecodeKernelBase<Pipeline_>
                                                1,
                                                rows * kPartialRow,
                                                rows};
+        // the workspace has room for the padding rows
         Base::StoreResult(result,
                           reinterpret_cast<ODataType*>(
                               parts.o + static_cast<long_index_t>(i_split) * parts.split_stride_o),
                           parts.lse + static_cast<long_index_t>(i_split) * parts.split_stride_lse,
                           i_tile * kM0,
-                          num_rows);
+                          rows,
+                          get_lane_id());
 
         if(kargs.num_splits <= kMaxClusterSplits)
             Combine::Combine(parts, out, i_tile * kM0, i_split, kargs.num_splits, num_rows, kHdimV);

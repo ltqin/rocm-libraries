@@ -193,10 +193,30 @@ TEST(MlaDecodePlan, SmallClustersBoundTheCount)
     EXPECT_EQ(mla_decode_get_plan(a, {256, 1}).num_splits, 1);
 }
 
-TEST(MlaDecodePlan, UnknownLengthUsesTheMean)
+// One sequence much longer than the others gets more workgroups. An even batch, and one whose long
+// sequence a balanced plan would not cut any shorter, keeps the cheaper plan.
+TEST(MlaDecodePlan, UnevenBatchesAreBalanced)
+{
+    const auto is_balanced = [](int batch, int nhead, int longest, int total) {
+        auto a           = make_args(batch, nhead, 1, longest);
+        a.num_kv_indices = total / a.page_size;
+        return mla_decode_get_plan(a, kFullDevice).balanced;
+    };
+    EXPECT_TRUE(is_balanced(64, 64, 131072, 64 * 8192));
+    EXPECT_TRUE(is_balanced(8, 16, 57344, 8 * 8192));
+    EXPECT_FALSE(is_balanced(64, 64, 8192, 64 * 8192));
+    EXPECT_FALSE(is_balanced(150, 64, 4096, 150 * 4096));
+    EXPECT_FALSE(is_balanced(1, 64, 131072, 131072));
+}
+
+TEST(MlaDecodePlan, UnknownLengthIsTakenForUneven)
 {
     auto a         = make_args(2, 16, 1, 640);
     a.max_seqlen_k = 0;
+    EXPECT_TRUE(mla_decode_get_plan(a, kFullDevice).balanced);
+    a              = make_args(1, 16, 1, 640);
+    a.max_seqlen_k = 0;
+    EXPECT_FALSE(mla_decode_get_plan(a, kFullDevice).balanced);
     EXPECT_EQ(mla_decode_get_plan(a, kFullDevice).num_splits, 10);
 }
 

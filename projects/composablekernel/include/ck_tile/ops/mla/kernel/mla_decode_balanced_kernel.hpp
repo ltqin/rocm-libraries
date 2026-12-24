@@ -3,22 +3,25 @@
 
 #pragma once
 
+#include "ck_tile/ops/mla/block/block_mla_decode_combine.hpp"
 #include "ck_tile/ops/mla/kernel/mla_decode_kernel_base.hpp"
 
 namespace ck_tile {
 
-// MLA decode that cuts the KV of the whole batch into even shares, for sequences of different
-// lengths. The host does not know the lengths: the workgroups find their share themselves.
+// MLA decode that gives every sequence as many KV splits as its length is worth, for sequences of
+// different lengths. The host does not know the lengths: the workgroups find their part themselves.
 //
 // Grid: x the (row tile, share) pairs, the shares running fastest; num_splits is the number of
 // shares. The sequences lie one after the other on a line, each as long as its pages plus
-// kSequenceCost tokens, and share i is [T * i / num_splits, T * (i + 1) / num_splits) of its length
-// T. A workgroup runs the parts of its share one by one, each a range of a sequence's KV.
+// kSequenceCost tokens. In units of a num_splits-th of the line, sequence b starts at a place that
+// rounds to first_share(b), and owns the shares from there to first_share(b + 1), in which it is
+// cut evenly. A sequence too short to own a share goes whole to the share it starts at. So a share
+// has a part of one sequence at most, which only costs a start, a partial result and a combine
+// once.
 //
-// A sequence that lies in one share is written to the output. The parts of one that shares cut are
-// partial results in the workspace: part j of a sequence is in slot first share + batch index + j,
-// which no other part has. They are combined by kRadix, and the parts so combined by kRadix again,
-// each time by the workgroup that arrives last. No workgroup waits for another one.
+// The parts of a sequence are partial results in the workspace, in the slots of their shares. They
+// are combined by kRadix, and the parts so combined by kRadix again, each time by the workgroup
+// that arrives last. No workgroup waits for another one.
 template <typename Pipeline_>
 struct MlaDecodeBalancedKernel : MlaDecodeKernelBase<Pipeline_>
 {
@@ -34,23 +37,24 @@ struct MlaDecodeBalancedKernel : MlaDecodeKernelBase<Pipeline_>
 
     // What starting on a sequence costs, in tokens of its KV.
     static constexpr index_t kSequenceCost = 128;
-    static constexpr index_t kRadix        = 8;
-    static constexpr index_t kMaxLevels    = 4;
-    static constexpr index_t kMaxShares    = kRadix * kRadix * kRadix * kRadix;
+    using GroupCombine              = BlockMlaDecodeCombine<ODataType, LSEDataType, kM0, kHdimV>;
+    static constexpr index_t kRadix = GroupCombine::kRadix;
+    static_assert(GroupCombine::GetSmemSize() <= Pipeline::GetSmemSize());
+    static constexpr index_t kMaxLevels = 4;
+    static constexpr index_t kMaxShares = kRadix * kRadix * kRadix * kRadix;
 
-    CK_TILE_HOST_DEVICE static constexpr long_index_t
-    GetNumSlots(index_t batch, index_t max_rows, index_t num_shares)
+    CK_TILE_HOST_DEVICE static constexpr long_index_t GetNumSlots(index_t max_rows,
+                                                                  index_t num_shares)
     {
-        return static_cast<long_index_t>(Base::GetPaddedRows(max_rows) / kM0) *
-               (num_shares + batch);
+        return static_cast<long_index_t>(Base::GetPaddedRows(max_rows) / kM0) * num_shares;
     }
 
-    // The workspace of a launch, by [row tile][slot]: partial O of kM0 rows, then their partial
+    // The workspace of a launch, by [row tile][share]: partial O of kM0 rows, then their partial
     // LSE, then kMaxLevels int32 counters, which are zero before and after a launch.
     CK_TILE_HOST static std::size_t
-    GetWorkspaceSize(index_t batch, index_t max_rows, index_t num_shares)
+    GetWorkspaceSize(index_t /*batch*/, index_t max_rows, index_t num_shares)
     {
-        return GetNumSlots(batch, max_rows, num_shares) *
+        return GetNumSlots(max_rows, num_shares) *
                (kM0 * (kPartialRow + 1) * sizeof(float) + kMaxLevels * sizeof(int32_t));
     }
 
@@ -66,60 +70,32 @@ struct MlaDecodeBalancedKernel : MlaDecodeKernelBase<Pipeline_>
         alignas(256) __shared__ char smem[Pipeline::GetSmemSize()];
         Base::LoadArguments(kargs);
 
-        const index_t i_tile          = blockIdx.x / kargs.num_splits;
-        const index_t i_share         = blockIdx.x % kargs.num_splits;
-        const long_index_t num_shares = kargs.num_splits;
+        const index_t i_tile  = blockIdx.x / kargs.num_splits;
+        const index_t i_share = blockIdx.x % kargs.num_splits;
+        const Line line(kargs);
 
-        // where a sequence starts on the line, and where a share does
-        const auto place_of = [&](index_t i_batch) {
-            return Base::LoadIndex(kargs.kv_indptr, i_batch) * kargs.page_size +
-                   i_batch * kSequenceCost;
-        };
-        const long_index_t length = place_of(kargs.batch);
-        const auto share_begin    = [&](index_t i) {
-            return static_cast<index_t>(length * i / num_shares);
-        };
-        const index_t begin = share_begin(i_share);
-        const index_t end   = share_begin(i_share + 1);
+        const index_t i_owner     = line.OwnerOf(i_share);
+        const index_t owner_begin = line.FirstShare(i_owner);
+        const index_t owner_end   = line.FirstShare(i_owner + 1);
 
-        index_t i_batch = CountSequencesBefore(kargs, begin);
-        for(index_t place = place_of(i_batch); place < end; ++i_batch)
+        // The part of the share's owner first, which other shares may wait for. Then the sequences
+        // without a share that start at this one, which come ahead of the owner, and at the last
+        // share those behind it. One call, since it inlines the whole pipeline.
+        index_t i_first = i_owner;
+        while(i_first > 0 && line.FirstShare(i_first - 1) == i_share)
+            --i_first;
+        const index_t num_before = i_owner - i_first;
+        const index_t num_behind = i_share == kargs.num_splits - 1 ? kargs.batch - 1 - i_owner : 0;
+        for(index_t i = 0; i <= num_before + num_behind; ++i)
         {
-            const index_t next_place = place_of(i_batch + 1);
-            const Sequence seq(kargs, i_batch);
-            if(i_tile * kM0 < seq.num_rows)
-            {
-                const auto token_at = [&](index_t at) {
-                    const index_t token = max(at - place - kSequenceCost, 0);
-                    return min(integer_least_multiple(token, Pipeline::kN0), seq.kv_len);
-                };
-                const auto result =
-                    Base::RunTile(kargs, seq, i_tile, token_at(begin), token_at(end), smem);
-
-                // the shares that hold the sequence's first and last place
-                const index_t first_share =
-                    min(static_cast<index_t>(((place + long_index_t{1}) * num_shares - 1) / length),
-                        kargs.num_splits - 1);
-                const index_t last_share =
-                    static_cast<index_t>((next_place * num_shares - 1) / length);
-                const auto out = Base::GetOutput(kargs, seq);
-                if(first_share == last_share)
-                    Base::StoreResult(result, out.o, out.lse, i_tile * kM0, seq.num_rows);
-                else
-                    CombineParts(kargs,
-                                 result,
-                                 out,
-                                 i_tile,
-                                 first_share + i_batch,
-                                 i_share - first_share,
-                                 last_share - first_share + 1,
-                                 seq.num_rows,
-                                 smem);
-            }
-            place = next_place;
-
-            // a wave ahead of the others would copy to LDS what they still read
-            block_sync_lds();
+            const index_t i_batch = i <= num_before ? i_owner - i : i_owner + i - num_before;
+            RunPart(kargs,
+                    i_batch,
+                    i_tile,
+                    i == 0 ? owner_begin : i_share,
+                    i == 0 ? i_share - owner_begin : 0,
+                    i == 0 ? owner_end - owner_begin : 1,
+                    smem);
         }
 
         // the next owner of the LDS may start with a copy
@@ -134,68 +110,130 @@ struct MlaDecodeBalancedKernel : MlaDecodeKernelBase<Pipeline_>
     using typename Base::BlockResult;
     using typename Base::Sequence;
 
-    // How many sequences end at or ahead of a place. The lanes of a wave probe the sequences
-    // together, so that a batch of any practical size takes one or two round trips to memory.
-    CK_TILE_DEVICE static index_t CountSequencesBefore(const Kargs& kargs, index_t place)
+    struct Line
     {
-        const index_t lane = get_lane_id();
-        index_t count      = 0;
-        index_t left       = kargs.batch;
-        while(left > 0)
+        const Kargs& kargs;
+        long_index_t length;
+
+        CK_TILE_DEVICE explicit Line(const Kargs& kargs_) : kargs(kargs_)
         {
-            const index_t step  = integer_divide_ceil(left, Pipeline::kWaveSize);
-            const index_t probe = min((lane + 1) * step, left); // sequences up to the probed one
-            const index_t end_at =
-                kargs.kv_indptr[count + probe] * kargs.page_size + (count + probe) * kSequenceCost;
-            const bool is_before = lane * step < left && end_at <= place;
-            const index_t before = __builtin_popcount(__builtin_amdgcn_ballot_w32(is_before));
-            // the answer is less than a step past the last probe that held
-            const index_t passed = min(before * step, left);
-            count += passed;
-            left = min(left - passed, step - 1);
+            length = PlaceOf(kargs, kargs.batch, Base::LoadIndex(kargs.kv_indptr, kargs.batch));
         }
-        return count;
+
+        // page_begin: kv_indptr of the sequence
+        CK_TILE_DEVICE static long_index_t
+        PlaceOf(const Kargs& kargs, index_t i_batch, index_t page_begin)
+        {
+            return static_cast<long_index_t>(page_begin) * kargs.page_size +
+                   static_cast<long_index_t>(i_batch) * kSequenceCost;
+        }
+
+        CK_TILE_DEVICE index_t FirstShare(index_t i_batch) const
+        {
+            const long_index_t place =
+                PlaceOf(kargs, i_batch, Base::LoadIndex(kargs.kv_indptr, i_batch));
+            return static_cast<index_t>((place * kargs.num_splits + length / 2) / length);
+        }
+
+        // The last sequence with FirstShare at most i_share. The lanes of a wave probe sequences
+        // together, so that a batch of any practical size takes one or two round trips to memory.
+        CK_TILE_DEVICE index_t OwnerOf(index_t i_share) const
+        {
+            const index_t lane       = get_lane_id();
+            const long_index_t limit = (i_share + long_index_t{1}) * length - length / 2;
+            index_t found            = 0; // sequence 0 starts at share 0
+            index_t left             = kargs.batch - 1;
+            while(left > 0)
+            {
+                const index_t step  = integer_divide_ceil(left, Pipeline::kWaveSize);
+                const index_t probe = found + min((lane + 1) * step, left);
+                const bool is_before =
+                    lane * step < left &&
+                    PlaceOf(kargs, probe, kargs.kv_indptr[probe]) * kargs.num_splits < limit;
+                const index_t before = __builtin_popcount(__builtin_amdgcn_ballot_w32(is_before));
+                // the answer is less than a step past the last probe that held
+                const index_t passed = min(before * step, left);
+                found += passed;
+                left = min(left - passed, step - 1);
+            }
+            return found;
+        }
+    };
+
+    // Part i_part of num_parts of a sequence, whose part 0 is that of share first_share.
+    CK_TILE_DEVICE static void RunPart(const Kargs& kargs,
+                                       index_t i_batch,
+                                       index_t i_tile,
+                                       index_t first_share,
+                                       index_t i_part,
+                                       index_t num_parts,
+                                       void* smem)
+    {
+        const Sequence seq(kargs, i_batch);
+        if(i_tile * kM0 >= seq.num_rows)
+            return;
+
+        // Opaque to the compiler, which would keep all that derives from the plain id across a loop
+        // over sequences, in registers the pipeline needs.
+        index_t lane = get_lane_id();
+        asm volatile("" : "+v"(lane));
+
+        const auto result = Base::RunTile(kargs,
+                                          seq,
+                                          i_tile,
+                                          seq.TokensBefore(i_part, num_parts),
+                                          seq.TokensBefore(i_part + 1, num_parts),
+                                          lane,
+                                          smem);
+        const auto out    = Base::GetOutput(kargs, seq);
+        if(num_parts == 1)
+            Base::StoreResult(result, out.o, out.lse, i_tile * kM0, seq.num_rows, lane);
+        else
+            CombineParts(kargs,
+                         result,
+                         out,
+                         i_tile,
+                         first_share,
+                         i_part,
+                         num_parts,
+                         seq.num_rows,
+                         lane,
+                         smem);
+        // a wave ahead of the others would copy to LDS what they still read
+        block_sync_lds();
     }
 
     // Leaves part i_part of num_parts of a sequence in its slot. The part that arrives last of a
-    // group combines the group, up to the output. slot: that of part 0.
+    // group combines the group, up to the output.
     CK_TILE_DEVICE static void CombineParts(const Kargs& kargs,
                                             const BlockResult& result,
                                             const typename Combine::Output& out,
                                             index_t i_tile,
-                                            index_t slot,
+                                            index_t first_share,
                                             index_t i_part,
                                             index_t num_parts,
                                             index_t num_rows,
+                                            index_t lane,
                                             void* smem)
     {
-        const long_index_t num_slots = GetNumSlots(kargs.batch, kargs.max_rows, kargs.num_splits);
+        const long_index_t num_slots = GetNumSlots(kargs.max_rows, kargs.num_splits);
         const long_index_t slot0 =
-            static_cast<long_index_t>(i_tile) * (kargs.num_splits + kargs.batch) + slot;
+            static_cast<long_index_t>(i_tile) * kargs.num_splits + first_share;
         float* const lse_parts  = kargs.workspace + num_slots * kM0 * kPartialRow;
         int32_t* const counters = reinterpret_cast<int32_t*>(lse_parts + num_slots * kM0);
-        const typename Combine::Partials parts{kargs.workspace + slot0 * kM0 * kPartialRow,
-                                               lse_parts + slot0 * kM0,
-                                               kPartialRow,
-                                               1,
-                                               kM0 * kPartialRow,
-                                               kM0};
+        ODataType* const o_part0 =
+            reinterpret_cast<ODataType*>(kargs.workspace + slot0 * kM0 * kPartialRow);
+        LSEDataType* const lse_part0 = lse_parts + slot0 * kM0;
+        const auto o_part            = [&](index_t i) {
+            return o_part0 + static_cast<long_index_t>(i) * kM0 * kHdimV;
+        };
+        const auto lse_part = [&](index_t i) { return lse_part0 + i * kM0; };
+
         // the rows of the tile, which a slot holds from its row 0 on
         const index_t row_begin = i_tile * kM0;
         const index_t tile_rows = min(num_rows - row_begin, kM0);
-        const typename Combine::Output tile_out{out.o + static_cast<long_index_t>(row_begin) *
-                                                            out.row_stride_o,
-                                                out.lse == nullptr ? nullptr : out.lse + row_begin,
-                                                out.row_stride_o,
-                                                out.row_stride_lse};
-
-        Base::template StoreResult<true>(
-            result,
-            reinterpret_cast<ODataType*>(parts.o +
-                                         static_cast<long_index_t>(i_part) * parts.split_stride_o),
-            parts.lse + static_cast<long_index_t>(i_part) * parts.split_stride_lse,
-            0,
-            tile_rows);
+        // a slot has room for the padding rows
+        Base::template StoreResult<true>(result, o_part(i_part), lse_part(i_part), 0, kM0, lane);
 
         index_t step = 1;
         for(index_t level = 0; step < num_parts; ++level, step *= kRadix)
@@ -208,14 +246,28 @@ struct MlaDecodeBalancedKernel : MlaDecodeKernelBase<Pipeline_>
             if(!Combine::IsLastToArrive(
                    counters + (slot0 + first) * kMaxLevels + level, count, smem))
                 return;
-            const auto combine = [&](auto to_output) {
-                Combine::template CombineRows<kRadix, 2, true, decltype(to_output)::value>(
-                    parts, tile_out, 0, first, step, count, 0, 1, tile_rows, kHdimV);
-            };
-            if(step * kRadix >= num_parts)
-                combine(bool_constant<true>{});
+            if(step * kRadix < num_parts)
+                GroupCombine{}(o_part(first),
+                               lse_part(first),
+                               step,
+                               count,
+                               tile_rows,
+                               o_part(first),
+                               lse_part(first),
+                               lane,
+                               smem,
+                               bool_constant<true>{});
             else
-                combine(bool_constant<false>{});
+                GroupCombine{}(o_part(first),
+                               lse_part(first),
+                               step,
+                               count,
+                               tile_rows,
+                               out.o + static_cast<long_index_t>(row_begin) * kHdimV,
+                               out.lse == nullptr ? nullptr : out.lse + row_begin,
+                               lane,
+                               smem,
+                               bool_constant<false>{});
         }
     }
 #endif

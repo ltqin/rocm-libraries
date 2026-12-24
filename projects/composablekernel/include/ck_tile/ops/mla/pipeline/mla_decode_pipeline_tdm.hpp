@@ -87,17 +87,17 @@ struct MlaDecodePipelineTdm : MlaDecodeTdmBase<Problem_>
     // max -inf and P is taken from the difference.
     static constexpr float kNoMax = -1e30f;
 
-    // scale_log2: the softmax scale times log2(e).
+    // scale_log2: the softmax scale times log2(e). lane: the lane id.
     CK_TILE_DEVICE BlockResult operator()(const QRows& q_rows,
                                           const TokenRange& range,
                                           float scale_log2,
+                                          index_t lane,
                                           void* smem) const
     {
         constexpr index_t kSteps  = BlockResult::kSteps;
         constexpr index_t kKSteps = Base::kKSteps;
         const LdsBytes lds        = Base::ToLds(smem);
         const index_t i_wave      = get_warp_id();
-        const index_t lane        = get_lane_id();
         const index_t lane_row    = lane & 15;
         const index_t num_tiles   = integer_divide_ceil(range.end - range.begin, kN0);
 
@@ -151,7 +151,7 @@ struct MlaDecodePipelineTdm : MlaDecodeTdmBase<Problem_>
         float row_sum[kGroups];
         index_t seen_end[kGroups]; // the tokens a row sees end here
         static_for<0, kGroups, 1>{}([&](auto g) {
-            const LdsBytes q_base = Base::KBase(q_lds + g * kBlockBytes);
+            const LdsBytes q_base = Base::KBase(q_lds + g * kBlockBytes, lane);
             static_for<0, kKSteps, 1>{}([&](auto i) { q[g][i] = Base::LoadK(q_base, i); });
             static_for<0, kSteps, 1>{}([&](auto d) { o[g][d] = Result{0.f}; });
             row_max[g]  = kNoMax;
@@ -172,11 +172,11 @@ struct MlaDecodePipelineTdm : MlaDecodeTdmBase<Problem_>
         typename Base::ReadAhead k;
         typename Base::ReadAhead v;
         const auto k_loader = [&](index_t i_tile) {
-            const LdsBytes base = Base::KBase(tile_at(i_tile) + i_wave * kBlockBytes);
+            const LdsBytes base = Base::KBase(tile_at(i_tile) + i_wave * kBlockBytes, lane);
             return [base](auto i) { return Base::LoadK(base, i); };
         };
         const auto v_loader = [&](index_t i_tile) {
-            const LdsBytes base = Base::VBase(tile_at(i_tile)) + i_wave * kSteps * 32;
+            const LdsBytes base = Base::VBase(tile_at(i_tile), lane) + i_wave * kSteps * 32;
             return [base](auto i) {
                 const LdsBytes blocks = base + i / kSteps * 2 * kBlockBytes;
                 return Base::LoadV(blocks, blocks + kBlockBytes, i % kSteps);
@@ -209,7 +209,7 @@ struct MlaDecodePipelineTdm : MlaDecodeTdmBase<Problem_>
                     static_for<0, kGroups, 1>{}([&](auto g) {
                         const index_t seen = seen_end[g] - first_token(i_tile);
                         if(seen < 16)
-                            Base::MaskScores(s[g], seen);
+                            Base::MaskScores(s[g], seen, lane);
                     });
                 }
                 float m[kGroups];

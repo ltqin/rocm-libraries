@@ -107,6 +107,15 @@ struct MlaDecodeKernelBase
             page_ids                 = kargs.kv_indices + page_begin;
             kv_len = num_pages == 0 ? 0 : (num_pages - 1) * kargs.page_size + last_len;
         }
+
+        // The tokens ahead of part i_part, of num_parts that differ by one token tile at most. With
+        // fewer tiles than parts some are empty.
+        CK_TILE_DEVICE index_t TokensBefore(index_t i_part, index_t num_parts) const
+        {
+            constexpr index_t kN0    = Pipeline::kN0;
+            const long_index_t tiles = integer_divide_ceil(kv_len, kN0);
+            return min(static_cast<index_t>(tiles * i_part / num_parts) * kN0, kv_len);
+        }
     };
 
     // Tile i_tile of the sequence's rows against its tokens [begin, end); begin is a multiple of
@@ -116,6 +125,7 @@ struct MlaDecodeKernelBase
                                               index_t i_tile,
                                               index_t begin,
                                               index_t end,
+                                              index_t lane,
                                               void* smem)
     {
         const typename Pipeline::QRows q_rows{
@@ -125,7 +135,7 @@ struct MlaDecodeKernelBase
             kargs.causal ? kargs.nhead : seq.num_rows};
         const typename Pipeline::TokenRange range{
             kargs.kv_ptr, seq.page_ids, kargs.page_size, begin, end, seq.kv_len};
-        return Pipeline{}(q_rows, range, kargs.scale_log2, smem);
+        return Pipeline{}(q_rows, range, kargs.scale_log2, lane, smem);
     }
 
     CK_TILE_DEVICE static typename Combine::Output GetOutput(const Kargs& kargs,
@@ -144,26 +154,34 @@ struct MlaDecodeKernelBase
                                            ODataType* o,
                                            LSEDataType* lse,
                                            index_t row_begin,
-                                           index_t num_rows)
+                                           index_t num_rows,
+                                           index_t lane)
     {
         constexpr index_t kDims  = 8; // that a lane holds of a step
         constexpr index_t kSteps = BlockResult::kSteps;
         static_assert(sizeof(result.group[0].o[0]) == kDims * sizeof(float));
 
         constexpr index_t kGroups = BlockResult::kGroups;
-        const index_t lane        = get_lane_id();
 
-        // All addresses and values come ahead of the first store: one that had to reuse the address
-        // register of a store before it would wait for that store's address translation.
+        // All addresses and values come ahead of the first store, and the stores of O follow each
+        // other without a branch: writing to a register that a store uses, and changing EXEC, waits
+        // for the address translation of the stores before.
         ODataType* o_at[kGroups];
+        index_t o_offs[kGroups]; // bytes from o
+        index_t lse_offs[kGroups];
         thread_buffer<ODataType, kDims> o_out[kGroups][kSteps];
-        LSEDataType lse_out[kGroups];
+        thread_buffer<LSEDataType, 1> lse_out[kGroups];
         index_t rows[kGroups];
+        const auto o_res   = make_wave_buffer_resource(o);
+        const auto lse_res = make_wave_buffer_resource(lse);
         static_for<0, kGroups, 1>{}([&](auto g) {
             const auto& part = result.group[g];
             rows[g]          = row_begin + BlockResult::FirstRow(g) + (lane & 15);
-            o_at[g] =
-                o + rows[g] * kHdimV + BlockResult::FirstStep() * 2 * kDims + (lane >> 4) * kDims;
+            const index_t at =
+                rows[g] * kHdimV + BlockResult::FirstStep() * 2 * kDims + (lane >> 4) * kDims;
+            o_at[g]     = o + at;
+            o_offs[g]   = at * sizeof(ODataType);
+            lse_offs[g] = rows[g] * sizeof(LSEDataType);
             // without a visible token the row sum is 0 and so is O
             const float rcp = part.row_sum > 0.f ? 1.f / part.row_sum : 0.f;
             static_for<0, kSteps, 1>{}([&](auto i) {
@@ -171,42 +189,44 @@ struct MlaDecodeKernelBase
                     o_out[g][i](j) = type_convert<ODataType>(part.o[i][index_t{j}] * rcp);
                 });
             });
-            constexpr float kLn2 = static_cast<float>(1.0 / C_LOG2E);
-            lse_out[g]           = part.row_sum > 0.f ? part.row_max * kLn2 + log(part.row_sum)
-                                                      : -numeric<float>::infinity();
+            constexpr float kLn2    = static_cast<float>(1.0 / C_LOG2E);
+            lse_out[g][number<0>{}] = part.row_sum > 0.f ? part.row_max * kLn2 + log(part.row_sum)
+                                                         : -numeric<float>::infinity();
         });
         __builtin_amdgcn_sched_barrier(0);
-        static_for<0, kGroups, 1>{}([&](auto g) {
-            if(rows[g] >= num_rows)
-                return;
-            const bool has_lse = lse != nullptr && BlockResult::StoresLse() && lane < 16;
-            if constexpr(kDeviceScope)
-            {
-                constexpr auto kScope = amd_buffer_coherence_enum::DEVICE;
-                const auto o_res      = make_wave_buffer_resource(o);
-                const auto o_offs =
-                    reinterpret_cast<uintptr_t>(o_at[g]) - reinterpret_cast<uintptr_t>(o);
-                static_for<0, kSteps, 1>{}([&](auto i) {
-                    amd_buffer_store_impl<ODataType, kDims, kScope>(
-                        o_out[g][i], o_res, o_offs + i * 2 * kDims * sizeof(ODataType), 0);
-                });
-                if(has_lse)
-                {
-                    thread_buffer<LSEDataType, 1> l;
-                    l[number<0>{}] = lse_out[g];
-                    amd_buffer_store_impl<LSEDataType, 1, kScope>(
-                        l, make_wave_buffer_resource(lse), rows[g] * sizeof(LSEDataType), 0);
-                }
-            }
-            else
-            {
-                static_for<0, kSteps, 1>{}([&](auto i) {
+        const auto store_o = [&](auto g) {
+            static_for<0, kSteps, 1>{}([&](auto i) {
+                if constexpr(kDeviceScope)
+                    // the constant as a scalar offset: added to the address it takes a register
+                    amd_buffer_store_impl<ODataType, kDims, amd_buffer_coherence_enum::DEVICE>(
+                        o_out[g][i],
+                        o_res,
+                        o_offs[g],
+                        i * 2 * kDims * static_cast<index_t>(sizeof(ODataType)));
+                else
                     __builtin_memcpy(o_at[g] + i * 2 * kDims, &o_out[g][i], sizeof(o_out[g][i]));
+            });
+        };
+        // both halves of the wave store the same LSE
+        const auto store_lse = [&](auto g) {
+            if constexpr(kDeviceScope)
+                amd_buffer_store_impl<LSEDataType, 1, amd_buffer_coherence_enum::DEVICE>(
+                    lse_out[g], lse_res, lse_offs[g], 0);
+            else
+                lse[rows[g]] = lse_out[g][number<0>{}];
+        };
+        const auto store = [&](auto store_group) {
+            if(row_begin + kM0 <= num_rows)
+                static_for<0, kGroups, 1>{}(store_group);
+            else
+                static_for<0, kGroups, 1>{}([&](auto g) {
+                    if(rows[g] < num_rows)
+                        store_group(g);
                 });
-                if(has_lse)
-                    lse[rows[g]] = lse_out[g];
-            }
-        });
+        };
+        store(store_o);
+        if(lse != nullptr && BlockResult::StoresLse())
+            store(store_lse);
     }
 #endif
 };

@@ -181,8 +181,8 @@ TEST_F(MlaDecode, LargeScaleWithSplits)
     }
 }
 
-// Shares of the whole batch: sequences that many shares cut, up to three levels of combining, and
-// shares that hold many sequences, some of them empty.
+// Sequences cut by their length: ones with many parts, up to three levels of combining, and shares
+// that hold many sequences, some of them empty.
 TEST_F(MlaDecode, Balanced)
 {
     const std::vector<std::vector<int32_t>> batches{

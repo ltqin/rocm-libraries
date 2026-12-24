@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#include "ck_tile/ops/mla/block/block_mla_decode_combine.hpp"
+#include "ck_tile/ops/mla/block/mla_decode_lds.hpp"
 #include "ck_tile/ops/mla/kernel/mla_decode_balanced_kernel.hpp"
 #include "ck_tile/ops/mla/kernel/mla_decode_kernel.hpp"
 #include "ck_tile/ops/mla/kernel/mla_decode_kernel_base.hpp"
