@@ -406,7 +406,7 @@ struct BlockFmhaPipelineQRKSVSTdmSched
     static constexpr bool kUsesTdmAffineDramPath       = true;
     static constexpr bool kUsesFixedSegmentedLdsArena  = true;
     static constexpr bool kUsesBatchLocalCausalOrder =
-        Geometry::kHeadDimQK == 64 || Geometry::kHeadDimQK == 128;
+        Geometry::kHeadDimQK == 64 || Geometry::kHeadDimQK == 128 || Geometry::kHeadDimQK == 256;
     static constexpr index_t kBlockPerCu = Policy::kBlockPerCu;
     // Q is staged in the K1 slot so Q, K0 and V0 load together when selected by Policy.
     static constexpr bool kOverlapQKVPrologue = Policy::template OverlapQKVPrologue<Problem>();

@@ -34,10 +34,10 @@ constexpr const char* kDtype = "bf16";
 constexpr int kD  = CK_TILE_FMHA_SINK_TEST_HEAD_DIM;
 constexpr int kN  = CK_TILE_FMHA_SINK_TEST_TILE_N;
 constexpr int kM  = CK_TILE_FMHA_SINK_TEST_TILE_M;
-constexpr int kDv = kD == 64 ? 64 : 128;
-// The D64 and D128 M64xN256 kernels do not fit their VGPR budgets without spilling when the mask
-// has sink tokens. No generated instance takes them.
-constexpr bool kTokenSinkSupported = kD != 64 && !(kD == 128 && kM == 64 && kN == 256);
+constexpr int kDv = kD == 192 ? 128 : kD;
+// The D64, D256 and D128 M64xN256 kernels do not fit their VGPR budgets without spilling when the
+// mask has sink tokens. No generated instance takes them.
+constexpr bool kTokenSinkSupported = kD != 64 && kD != 256 && !(kD == 128 && kM == 64 && kN == 256);
 
 void Check(hipError_t rc)
 {

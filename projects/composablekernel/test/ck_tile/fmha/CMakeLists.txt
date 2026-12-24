@@ -526,7 +526,7 @@ if(SUPPORTED_GPU_TARGETS MATCHES "gfx125")
 
     # Geometries are d<head dim>[_m<tile M>]_n<tile N>; tile M defaults to 128.
     foreach(geometry IN ITEMS d64_n128 d128_n128 d128_m64_n128 d128_m64_n256
-            d192_n64 d192_n96 d192_n128 d192_m64_n64 d192_m64_n128)
+            d192_n64 d192_n96 d192_n128 d192_m64_n64 d192_m64_n128 d256_m64_n64)
         string(REGEX MATCH "^d([0-9]+)(_m([0-9]+))?_n([0-9]+)$" _ ${geometry})
         set(head_dim ${CMAKE_MATCH_1})
         set(tile_n ${CMAKE_MATCH_4})

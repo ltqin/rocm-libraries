@@ -459,11 +459,13 @@ class _CompiledDispatcher:
 
 def _not_batch_sched_m64(trait):
     """Trait filter for tests of the M128 tile boundaries in batch mode: their small grids leave
-    CUs idle, where the M64 tiles come first. test_batch_m64_grid_rule covers those."""
+    CUs idle, where the M64 tiles come first. test_batch_m64_grid_rule covers those. D256 has
+    the M64 tile only."""
     return not (
         trait.pipeline_tag == "qr_tdm_sched"
         and trait.mode == "batch"
         and trait.bm0 == 64
+        and int(trait.hdim) != 256
     )
 
 
@@ -474,7 +476,8 @@ def _check_sched_m64_twins(test, kernels):
     (plus M64xN256 on non-generic-window D64 / D128 traits).
     """
     sched = [k for k in kernels if k.F_pipeline.tag == "qr_tdm_sched"]
-    m64 = [k for k in sched if k.F_tile.F_bm0 == 64]
+    # D256 has the M64 tile only, so there is no M128 trait to match.
+    m64 = [k for k in sched if k.F_tile.F_bm0 == 64 and k.F_hdim != 256]
     for kernel in m64:
         test.assertIn(kernel.F_hdim, (64, 128, 192), kernel.filename)
         expected_bn0 = (64, 128) if kernel.F_hdim == 192 else (128, 256)
@@ -864,7 +867,7 @@ message(\"options:${{options}}\")
                 candidates = [
                     kernel
                     for kernel in kernels
-                    if kernel.F_pipeline.tag == _D192_PIPELINE
+                    if kernel.F_pipeline.tag == _D192_PIPELINE and kernel.F_hdim == 192
                 ]
 
                 self.assertTrue(candidates)
@@ -1028,7 +1031,10 @@ message(\"options:${{options}}\")
                     self.assertTrue(
                         all(fnmatch(kernel.name, kernel_filter) for kernel in kernels)
                     )
-                    self.assertTrue(all(kernel.F_hdim == 192 for kernel in kernels))
+                    self.assertEqual(
+                        {kernel.F_hdim for kernel in kernels},
+                        {192} if "d192" in kernel_filter else {192, 256},
+                    )
                     if kernel_filter == f"*{_D192_PIPELINE}*":
                         self.assertEqual(candidate_count, len(kernels))
 
@@ -1238,10 +1244,10 @@ class TestCompiledGfx125D192Dispatch(unittest.TestCase):
                     )
                 ],
             )
-            generic256 = dispatch.expected_id(
+            sched256 = dispatch.expected_id(
                 mode=mode,
                 hdim=256,
-                pipeline="qr_tdm",
+                pipeline="qr_tdm_sched",
                 bm0=64,
                 mask="s_no",
                 lse="f",
@@ -1250,7 +1256,7 @@ class TestCompiledGfx125D192Dispatch(unittest.TestCase):
                 sink="f",
             )
             self.assertEqual(
-                dispatch.run(group=group, hdim_q=256, hdim_v=256), [generic256]
+                dispatch.run(group=group, hdim_q=256, hdim_v=256), [sched256]
             )
 
     def test_n128_long_k_one_wave_selector_and_n64_fallback(self):
@@ -1408,6 +1414,7 @@ class TestCompiledGfx125D192Dispatch(unittest.TestCase):
                     (192, 64),
                     (192, 96),
                     (192, 128),
+                    (256, 64),
                 )
             },
         )
@@ -1902,9 +1909,9 @@ class TestCompiledGfx125D192Dispatch(unittest.TestCase):
                     modes = sorted({kernel.F_mode for kernel in kernels})
                     family = [kernel for kernel in kernels if _is_family_kernel(kernel)]
                     expected_family_dims = (
-                        {64, 128, 192}
+                        {64, 128, 192, 256}
                         if optdims == [-1]
-                        else {64, 128, 192}.intersection(optdims)
+                        else {64, 128, 192, 256}.intersection(optdims)
                     )
                     self.assertEqual(
                         {kernel.F_hdim for kernel in family}, expected_family_dims
@@ -2376,12 +2383,12 @@ class TestGfx125V128Codegen(unittest.TestCase):
 
     def test_sched_respects_requested_dimensions(self):
         for dimensions, expected in (
-            ([-1], {64, 128, 192}),
+            ([-1], {64, 128, 192, 256}),
             ([128], {128}),
             ([192], {192}),
-            ([256], set()),
+            ([256], {256}),
             ([128, 192], {128, 192}),
-            ([32, 64, 80, 128, 256], {64, 128}),
+            ([32, 64, 80, 128, 256], {64, 128, 256}),
             ([], set()),
             ([64], {64}),
         ):
@@ -2423,9 +2430,9 @@ class TestGfx125V128Codegen(unittest.TestCase):
             ["gfx1250"], f"*{dtype}*_qr_tdm_sched_*", receipt, dimensions, "simplified"
         )
         selected_dims = (
-            {64, 128, 192}
+            {64, 128, 192, 256}
             if dimensions == [-1]
-            else {64, 128, 192}.intersection(dimensions)
+            else {64, 128, 192, 256}.intersection(dimensions)
         )
         self.assertEqual({k.F_hdim for k in kernels}, selected_dims)
         m64 = _check_sched_m64_twins(self, kernels)
@@ -3349,6 +3356,7 @@ class TestGfx125V128Codegen(unittest.TestCase):
                     (192, 64, 128),
                     (192, 96, 128),
                     (192, 128, 128),
+                    (256, 64, 256),
                 )
             }
             | {(dtype, 64, n, 64) for dtype in ("bf16", "fp16") for n in (128, 256)},
@@ -3468,7 +3476,7 @@ class TestGfx125V128Codegen(unittest.TestCase):
                 self.assertTrue(line.startswith(f"{i}:"))
                 self.assertEqual(
                     "-amdgpu-expert-scheduling-mode" in line,
-                    i in (0, 1, 2, 3, 5, 12, 13, 14, 16, 18),
+                    i in (0, 1, 2, 3, 5, 6, 12, 13, 14, 16, 18),
                 )
                 self.assertNotIn("-wwm-regalloc=fast", line)
 
@@ -5255,6 +5263,71 @@ class TestQrTdmSchedTileDispatchAndSpanBounds(unittest.TestCase):
                 window_size_left=-1, window_size_right=16,
             )
             self.assertEqual(by_id[sel_shifted[0]].F_pipeline.tag, "qr_tdm")
+
+    @unittest.skipUnless(_HOST_CXX, "a C++17 host compiler is required")
+    def test_d256_dispatch(self):
+        for mask_impl, dtype in itertools.product(
+            ("simplified", "generic"), ("bf16", "fp16")
+        ):
+            with self.subTest(mask_impl=mask_impl, dtype=dtype):
+                self.check_d256_dispatch(mask_impl, dtype)
+
+    def check_d256_dispatch(self, mask_impl, dtype):
+        pool, kernels = get_fwd_blobs(
+            targets=["gfx1250"],
+            kernel_filter=f"fmha_fwd_d256_{dtype}_*_nlogits_nbias_*_ndropout_nskip_nqscale_*",
+            receipt=600,
+            optdim_list=[256],
+            mask_impl=mask_impl,
+        )
+        sched = [k for k in kernels if k.F_pipeline.tag == "qr_tdm_sched"]
+        self.assertEqual(
+            {(k.F_tile.F_bm0, k.F_tile.F_bn0, k.F_tile.F_occupancy) for k in sched},
+            {(64, 64, 2)},
+        )
+        for kernel in sched:
+            self.assertEqual(kernel.F_pipeline.F_dpad, "f")
+            self.assertEqual(
+                kernel.F_pipeline.F_spad, "t" if kernel.F_mode == "group" else "f"
+            )
+        dispatch = _CompiledDispatcher(self, pool, kernels)
+        by_id = {idx: k for k, idx in dispatch.kernel_ids}
+
+        def selected(**kwargs):
+            args = dict(
+                hdim_q=256,
+                hdim_v=256,
+                dtype=dtype,
+                nhead_k=8,
+                stride_o=2048,
+                nhead_stride_o=256,
+            )
+            result = dispatch.run(**(args | kwargs))
+            self.assertGreater(result[0], 0)
+            pipeline = by_id[result[0]].F_pipeline
+            return pipeline.tag, pipeline.F_sink
+
+        logit = dict(sink=1, has_sink_ptr=1)
+        for group, mask in itertools.product((0, 1), (0, 1, 2, 3)):
+            base = dict(group=group, mask=mask, window_size_right=0)
+            with self.subTest(**base):
+                # Partial tiles and empty keys included.
+                for q, k in ((64, 64), (65, 77), (100, 0), (128, 128), (2048, 4097)):
+                    size = dict(seqlen_q=q, max_seqlen_q=q, seqlen_k=k)
+                    self.assertEqual(selected(**base, **size), ("qr_tdm_sched", "f"))
+                    self.assertEqual(
+                        selected(**base, **size, **logit), ("qr_tdm_sched", "t")
+                    )
+                for changes in (
+                    dict(seqlen_q=63, max_seqlen_q=63),
+                    dict(hdim_q=240),
+                    dict(hdim_v=240),
+                    dict(o_offset=2),
+                    dict(stride_o=2052),
+                    dict(logit, lse=1),
+                    dict(logit, sink_size=4),
+                ):
+                    self.assertEqual(selected(**(base | changes))[0], "qr_tdm", changes)
 
     @unittest.skipUnless(_HOST_CXX, "a C++17 host compiler is required")
     def test_d128_d192_sink_logit_dispatch(self):

@@ -283,10 +283,11 @@ struct FmhaFwdKernel
     static constexpr bool kUseTrLoad    = detail::is_using_trload_v<FmhaPipeline>;
     static constexpr bool kIsTdmSchedD128 =
         kPipelineName == "qr_tdm_sched" && FmhaPipeline::BlockFmhaShape::kQKHeaddim == 128;
-    static constexpr bool kIsTdmSchedV128 =
-        kPipelineName == "qr_tdm_sched" && FmhaPipeline::BlockFmhaShape::kN1 == 128;
+    static constexpr bool kIsTdmSchedV128OrV256 =
+        kPipelineName == "qr_tdm_sched" &&
+        (FmhaPipeline::BlockFmhaShape::kN1 == 128 || FmhaPipeline::BlockFmhaShape::kN1 == 256);
     static constexpr bool kUseAsyncLdsOStore =
-        kIsTdmSchedV128 && kUsesFixedSegmentedLdsArena && sizeof(ODataType) == 2;
+        kIsTdmSchedV128OrV256 && kUsesFixedSegmentedLdsArena && sizeof(ODataType) == 2;
     // Eligible batch- and group-mode qr_tdm_sched tiles fit two co-resident workgroups in the
     // 320 KiB gfx125 LDS arena (<= 160 KiB / WG, excluding 172 KiB D192 N128, 210 KiB D128
     // M256xN128, and 280 KiB D128 M64xN256; batch GroupWgpL2 specifically repairs 256-CU / 8-XCC
@@ -324,7 +325,7 @@ struct FmhaFwdKernel
     static constexpr index_t kAsyncOStoreVec            = kAsyncOStoreBytes / sizeof(ODataType);
     static constexpr uint64_t kAsyncOTileSpanLimitBytes = uint64_t{1} << 32;
     // Opt-in batch-local causal order (Path::BatchCausal): matched by pipelines
-    // declaring kUsesBatchLocalCausalOrder = true (validated sched D64/D128) and
+    // declaring kUsesBatchLocalCausalOrder = true (validated sched D64/D128/D256) and
     // plain qr_tdm via detail::is_named_qr_tdm; other pipelines (such as sched
     // D192 or subclasses of qr_tdm) do not take BatchCausal. GetTileIndex
     // additionally requires batch BHSD, square causal attention, one V tile, and
