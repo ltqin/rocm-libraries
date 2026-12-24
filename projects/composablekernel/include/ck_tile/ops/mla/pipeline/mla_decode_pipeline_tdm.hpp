@@ -51,6 +51,10 @@ struct MlaDecodePipelineTdm : MlaDecodeTdmBase<Problem_>
     static constexpr index_t kMaxOffset  = kPOffset + 2 * kPBytes;
     static constexpr index_t kSmemBytes  = kMaxOffset + 2 * kMaxBytes;
 
+    // QRows::NumHidden is at most this: the tokens hidden from a row lie in the last two tiles of a
+    // range, the last one having a token at least.
+    static constexpr index_t kMaxHidden = kN0;
+
     CK_TILE_HOST_DEVICE static constexpr index_t GetSmemSize() { return kSmemBytes; }
 
 #if defined(__gfx125__)
@@ -77,6 +81,10 @@ struct MlaDecodePipelineTdm : MlaDecodeTdmBase<Problem_>
         // one wave stores the LSE of a row
         CK_TILE_DEVICE static bool StoresLse() { return get_warp_id() == 0; }
     };
+
+    // The row max ahead of the first visible token: finite, since a tile without one has the row
+    // max -inf and P is taken from the difference.
+    static constexpr float kNoMax = -1e30f;
 
     // scale_log2: the softmax scale times log2(e).
     CK_TILE_DEVICE BlockResult operator()(const QRows& q_rows,
@@ -140,12 +148,15 @@ struct MlaDecodePipelineTdm : MlaDecodeTdmBase<Problem_>
         Result o[kGroups][kSteps];
         float row_max[kGroups];
         float row_sum[kGroups];
+        index_t seen_end[kGroups]; // the tokens a row sees end here
         static_for<0, kGroups, 1>{}([&](auto g) {
             const LdsBytes q_base = Base::KBase(q_lds + g * kBlockBytes);
             static_for<0, kKSteps, 1>{}([&](auto i) { q[g][i] = Base::LoadK(q_base, i); });
             static_for<0, kSteps, 1>{}([&](auto d) { o[g][d] = Result{0.f}; });
-            row_max[g] = -numeric<float>::infinity();
-            row_sum[g] = 0.f;
+            row_max[g]  = kNoMax;
+            row_sum[g]  = 0.f;
+            seen_end[g] = min(
+                range.end, range.seq_end - q_rows.NumHidden(q_rows.row_begin + g * 16 + lane_row));
         });
 
         // plus a constant for the wave and the group, see LdsBytes
@@ -171,7 +182,8 @@ struct MlaDecodePipelineTdm : MlaDecodeTdmBase<Problem_>
             };
         };
 
-        // A steady round issues a transfer and has 16 tokens in every wave.
+        // A steady round issues a transfer, so two tiles follow its own: every row sees all of its
+        // tokens, see kMaxHidden.
         const auto run_round = [&](index_t i_tile, auto has_qk, auto has_pv, auto steady) {
             constexpr bool kSteady   = decltype(steady)::value;
             constexpr bool kHasQK    = decltype(has_qk)::value;
@@ -193,9 +205,11 @@ struct MlaDecodePipelineTdm : MlaDecodeTdmBase<Problem_>
 
                 if constexpr(!kSteady)
                 {
-                    const index_t valid = range.end - first_token(i_tile);
-                    if(valid < 16)
-                        static_for<0, kGroups, 1>{}([&](auto g) { Base::MaskScores(s[g], valid); });
+                    static_for<0, kGroups, 1>{}([&](auto g) {
+                        const index_t seen = seen_end[g] - first_token(i_tile);
+                        if(seen < 16)
+                            Base::MaskScores(s[g], seen);
+                    });
                 }
                 float m[kGroups];
                 static_for<0, kGroups, 1>{}([&](auto g) {

@@ -64,14 +64,25 @@ struct MlaDecodeTdmBase
         index_t page_size;
         index_t begin;
         index_t end;
+        index_t seq_end; // of the sequence
     };
 
-    // Rows [row_begin, row_begin + kM0) of Q, those from num_rows on being padding.
+    // Rows [row_begin, row_begin + kM0) of a sequence's Q, those from num_rows on being padding. A
+    // row is a head of a query token, the heads of a token being next to each other.
     struct QRows
     {
         const QDataType* q; // row 0
         index_t row_begin;
         index_t num_rows;
+        // With causality a query token sees one token more than the one before it, and the last one
+        // all: rows of a token. Else num_rows.
+        index_t rows_per_step;
+
+        // How many tokens at the end of the sequence a row does not see.
+        CK_TILE_DEVICE index_t NumHidden(index_t row) const
+        {
+            return num_rows > rows_per_step ? max(num_rows - 1 - row, 0) / rows_per_step : 0;
+        }
     };
 
 #if defined(__gfx125__)

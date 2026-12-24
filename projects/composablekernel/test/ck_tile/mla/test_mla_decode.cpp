@@ -13,15 +13,10 @@ namespace {
 
 constexpr float kScale = 0.0721687836f; // 1 / sqrt(192)
 
-void expect_matches_reference(const std::vector<int32_t>& seqlens_k,
-                              int nhead,
-                              int page_size          = 64,
+void expect_matches_reference(const mla_decode_problem& p,
                               bool has_lse           = true,
-                              float scale            = kScale,
                               mla_decode_plan forced = {})
 {
-    const auto p = make_mla_decode_problem(
-        std::vector<int32_t>(seqlens_k.size(), 1), seqlens_k, nhead, page_size, scale, true, 17);
     auto o       = p.make_o();
     auto lse     = p.make_lse();
     auto o_ref   = p.make_o();
@@ -32,6 +27,21 @@ void expect_matches_reference(const std::vector<int32_t>& seqlens_k,
     ASSERT_GE(run.time_ms, 0.f) << run.reason;
     p.run_reference(o_ref, lse_ref);
     EXPECT_TRUE(check_mla_decode(o, lse, has_lse, o_ref, lse_ref));
+}
+
+// one query token per sequence
+void expect_matches_reference(const std::vector<int32_t>& seqlens_k,
+                              int nhead,
+                              int page_size          = 64,
+                              bool has_lse           = true,
+                              float scale            = kScale,
+                              mla_decode_plan forced = {})
+{
+    const std::vector<int32_t> seqlens_q(seqlens_k.size(), 1);
+    expect_matches_reference(
+        make_mla_decode_problem(seqlens_q, seqlens_k, nhead, page_size, scale, true, 17),
+        has_lse,
+        forced);
 }
 
 constexpr int kTiles[] = {16, 32, 64};
@@ -82,6 +92,44 @@ TEST_F(MlaDecode, PageSizes)
         SCOPED_TRACE(page_size);
         expect_matches_reference({500, 97}, 16, page_size);
     }
+}
+
+// The tokens causality hides reach over the end of a token tile and of a split, and rows of
+// different query tokens share a tile.
+TEST_F(MlaDecode, SeveralQueryTokens)
+{
+    for(bool causal : {true, false})
+        for(int tile : kTiles)
+            for(int nhead : {8, 12, 16, 64, 96})
+                for(int n : {1, 3, 16, 32})
+                {
+                    SCOPED_TRACE(testing::Message() << "causal " << causal << ", tile " << tile
+                                                    << ", nhead " << nhead << ", splits " << n);
+                    expect_matches_reference(
+                        make_mla_decode_problem({5, 5}, {2050, 130}, nhead, 64, kScale, causal, 31),
+                        true,
+                        {tile, n});
+                }
+}
+
+// Sequences with fewer query tokens than others, with none, and with more than they have keys.
+TEST_F(MlaDecode, UnevenQueryTokens)
+{
+    for(int tile : kTiles)
+        for(int n : {0, 1, 4})
+        {
+            SCOPED_TRACE(testing::Message() << "tile " << tile << ", splits " << n);
+            expect_matches_reference(
+                make_mla_decode_problem(
+                    {1, 8, 0, 4, 3, 2}, {700, 64, 100, 2, 0, 1025}, 24, 64, kScale, true, 37),
+                true,
+                {tile, n});
+        }
+}
+
+TEST_F(MlaDecode, MostQueryTokens)
+{
+    expect_matches_reference(make_mla_decode_problem({64}, {300}, 4, 64, kScale, true, 41));
 }
 
 TEST_F(MlaDecode, WithoutLse) { expect_matches_reference({700, 20}, 64, 64, false); }
@@ -147,4 +195,5 @@ TEST_F(MlaDecode, UnsupportedArgumentsAreRejected)
     };
     expect_rejected(make_mla_decode_problem({1}, {100}, 16, 48, kScale, true, 1));
     expect_rejected(make_mla_decode_problem({1}, {100}, 129, 64, kScale, true, 1));
+    expect_rejected(make_mla_decode_problem({65}, {100}, 16, 64, kScale, true, 1));
 }

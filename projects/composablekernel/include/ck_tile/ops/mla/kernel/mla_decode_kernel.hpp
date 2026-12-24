@@ -38,17 +38,17 @@ struct MlaDecodeKernel
     // tile][kMaxClusterSplits], which are zero before and after a launch.
     static constexpr index_t kPartialRow = kHdimV * sizeof(ODataType) / sizeof(float);
 
-    CK_TILE_HOST_DEVICE static constexpr index_t GetPaddedRows(index_t nhead)
+    CK_TILE_HOST_DEVICE static constexpr index_t GetPaddedRows(index_t max_rows)
     {
-        return integer_least_multiple(nhead, kM0);
+        return integer_least_multiple(max_rows, kM0);
     }
 
     CK_TILE_HOST static std::size_t
-    GetWorkspaceSize(index_t batch, index_t nhead, index_t num_splits)
+    GetWorkspaceSize(index_t batch, index_t max_rows, index_t num_splits)
     {
         if(num_splits == 1)
             return 0;
-        const std::size_t tiles = static_cast<std::size_t>(batch) * GetPaddedRows(nhead) / kM0;
+        const std::size_t tiles = static_cast<std::size_t>(batch) * GetPaddedRows(max_rows) / kM0;
         return tiles * num_splits * kM0 * (kPartialRow + 1) * sizeof(float) +
                tiles * kMaxClusterSplits * sizeof(int32_t);
     }
@@ -66,14 +66,16 @@ struct MlaDecodeKernel
         float* workspace; // see GetWorkspaceSize; null with one split
         index_t batch;
         index_t nhead;
+        index_t max_rows;   // nhead times the query tokens of the sequence with the most
         index_t page_size;  // a multiple of Pipeline::kN0
         index_t num_splits; // up to kMaxClusterSplits, or up to that many times kMaxClusterSplits
         float scale_log2;   // softmax scale * log2(e)
+        bool causal;        // query i of n does not see the last n - 1 - i <= kMaxHidden tokens
     };
 
     CK_TILE_HOST static constexpr dim3 GridSize(const Kargs& kargs)
     {
-        return dim3(GetPaddedRows(kargs.nhead) / kM0 * kargs.num_splits, kargs.batch, 1);
+        return dim3(GetPaddedRows(kargs.max_rows) / kM0 * kargs.num_splits, kargs.batch, 1);
     }
     CK_TILE_HOST static constexpr dim3 ClusterSize(const Kargs& kargs)
     {
@@ -97,13 +99,15 @@ struct MlaDecodeKernel
                      "s"(kargs.kv_indptr),
                      "s"(kargs.kv_indices),
                      "s"(kargs.kv_last_page_lens),
-                     "s"(kargs.scale_log2));
+                     "s"(kargs.scale_log2),
+                     "s"(kargs.max_rows));
 
         const index_t i_tile  = blockIdx.x / kargs.num_splits;
         const index_t i_split = blockIdx.x % kargs.num_splits;
         const index_t i_batch = blockIdx.y;
 
         const index_t i_query    = kargs.qo_indptr[i_batch];
+        const index_t num_rows   = (kargs.qo_indptr[i_batch + 1] - i_query) * kargs.nhead;
         const index_t page_begin = kargs.kv_indptr[i_batch];
         const index_t num_pages  = kargs.kv_indptr[i_batch + 1] - page_begin;
         const index_t last_len   = kargs.kv_last_page_lens[i_batch];
@@ -118,12 +122,16 @@ struct MlaDecodeKernel
         const typename Pipeline::QRows q_rows{kargs.q_ptr + static_cast<long_index_t>(i_query) *
                                                                 kargs.nhead * kHdimQK,
                                               i_tile * kM0,
-                                              kargs.nhead};
+                                              num_rows,
+                                              kargs.causal ? kargs.nhead : num_rows};
+        // a tile past the rows of its sequence only takes part in the combine
+        const index_t split_end = i_tile * kM0 < num_rows ? i_split + 1 : i_split;
         const typename Pipeline::TokenRange range{kargs.kv_ptr,
                                                   kargs.kv_indices + page_begin,
                                                   kargs.page_size,
                                                   tokens_before(i_split),
-                                                  tokens_before(i_split + 1)};
+                                                  tokens_before(split_end),
+                                                  kv_len};
 
         const auto result = Pipeline{}(q_rows, range, kargs.scale_log2, smem);
 
@@ -134,9 +142,9 @@ struct MlaDecodeKernel
                                            kHdimV,
                                            1};
         if(kargs.num_splits == 1)
-            StoreResult(result, out.o, out.lse, i_tile * kM0, kargs.nhead);
+            StoreResult(result, out.o, out.lse, i_tile * kM0, num_rows);
         else
-            CombineSplits(kargs, result, out, i_batch, i_tile, i_split, smem);
+            CombineSplits(kargs, result, out, i_batch, i_tile, i_split, num_rows, smem);
 
         // the next owner of the LDS may start with a copy
         lds_flush(smem);
@@ -205,9 +213,10 @@ struct MlaDecodeKernel
                                              index_t i_batch,
                                              index_t i_tile,
                                              index_t i_split,
+                                             index_t num_rows,
                                              void* smem)
     {
-        const index_t rows           = GetPaddedRows(kargs.nhead);
+        const index_t rows           = GetPaddedRows(kargs.max_rows);
         const long_index_t part_rows = static_cast<long_index_t>(kargs.num_splits) * rows;
         float* const lse_parts       = kargs.workspace + kargs.batch * part_rows * kPartialRow;
         const typename Combine::Partials parts{kargs.workspace + i_batch * part_rows * kPartialRow,
@@ -221,11 +230,10 @@ struct MlaDecodeKernel
                                                                parts.split_stride_o),
                     parts.lse + static_cast<long_index_t>(i_split) * parts.split_stride_lse,
                     i_tile * kM0,
-                    kargs.nhead);
+                    num_rows);
 
         if(kargs.num_splits <= kMaxClusterSplits)
-            Combine::Combine(
-                parts, out, i_tile * kM0, i_split, kargs.num_splits, kargs.nhead, kHdimV);
+            Combine::Combine(parts, out, i_tile * kM0, i_split, kargs.num_splits, num_rows, kHdimV);
         else
         {
             int32_t* const counters =
@@ -237,7 +245,7 @@ struct MlaDecodeKernel
                                      i_split,
                                      kMaxClusterSplits,
                                      kargs.num_splits,
-                                     kargs.nhead,
+                                     num_rows,
                                      kHdimV,
                                      counters,
                                      smem);

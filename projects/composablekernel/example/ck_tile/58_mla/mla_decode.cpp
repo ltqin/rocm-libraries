@@ -54,9 +54,11 @@ float launch(Kernel,
                                        static_cast<float*>(a.workspace_ptr),
                                        a.batch,
                                        a.nhead,
+                                       a.nhead * a.max_seqlen_q,
                                        a.page_size,
                                        num_splits,
-                                       static_cast<float>(a.sm_scale * C_LOG2E)};
+                                       static_cast<float>(a.sm_scale * C_LOG2E),
+                                       a.causal};
     return ck_tile::launch_kernel(config,
                                   ck_tile::make_cluster_kernel<0, Attr>(Kernel{},
                                                                         Kernel::ClusterSize(kargs),
@@ -94,8 +96,9 @@ std::string mla_decode_unsupported_reason(const mla_decode_args& a)
         return "empty batch";
     if(a.nhead > 128)
         return "more than 128 heads";
-    if(a.max_seqlen_q != 1 || a.total_q != a.batch)
-        return "more than one query token per sequence";
+    if(a.max_seqlen_q > Kernel16::Pipeline::kMaxHidden)
+        return "more than " + std::to_string(Kernel16::Pipeline::kMaxHidden) +
+               " query tokens per sequence";
     const auto plan = mla_decode_get_plan(a, mla_decode_get_limits());
     if(plan.rows_per_tile != 16 && plan.rows_per_tile != 32 && plan.rows_per_tile != 64)
         return "rows_per_tile is not 16, 32 or 64";
