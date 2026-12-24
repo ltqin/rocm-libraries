@@ -15,10 +15,10 @@ constexpr float kScale = 0.0721687836f; // 1 / sqrt(192)
 
 void expect_matches_reference(const std::vector<int32_t>& seqlens_k,
                               int nhead,
-                              int page_size  = 64,
-                              bool has_lse   = true,
-                              float scale    = kScale,
-                              int num_splits = 0)
+                              int page_size          = 64,
+                              bool has_lse           = true,
+                              float scale            = kScale,
+                              mla_decode_plan forced = {})
 {
     const auto p = make_mla_decode_problem(
         std::vector<int32_t>(seqlens_k.size(), 1), seqlens_k, nhead, page_size, scale, true, 17);
@@ -28,11 +28,13 @@ void expect_matches_reference(const std::vector<int32_t>& seqlens_k,
     auto lse_ref = p.make_lse();
 
     const ck_tile::stream_config config{nullptr, false};
-    const auto run = run_mla_decode(p, num_splits, has_lse, config, o, lse);
+    const auto run = run_mla_decode(p, forced, has_lse, config, o, lse);
     ASSERT_GE(run.time_ms, 0.f) << run.reason;
     p.run_reference(o_ref, lse_ref);
     EXPECT_TRUE(check_mla_decode(o, lse, has_lse, o_ref, lse_ref));
 }
+
+constexpr int kTiles[] = {16, 32, 64};
 
 class MlaDecode : public ::testing::Test
 {
@@ -46,23 +48,26 @@ class MlaDecode : public ::testing::Test
 
 } // namespace
 
-// around the ends of a wave's tile (32), of a round of the waves (128) and of the two buffers
+// around the ends of a wave's tokens, of a tile, of a round of the waves and of the LDS buffers
 TEST_F(MlaDecode, SequenceLengths)
 {
-    for(int s_k : {1, 2, 31, 32, 33, 63, 64, 65, 127, 128, 129, 255, 256, 257, 300, 1000, 2048})
-    {
-        SCOPED_TRACE(s_k);
-        expect_matches_reference({s_k}, 16);
-    }
+    for(int tile : kTiles)
+        for(int s_k : {1,  2,   15,  16,  17,  31,  32,  33,  63,   64,
+                       65, 127, 128, 129, 255, 256, 257, 300, 1000, 2048})
+        {
+            SCOPED_TRACE(testing::Message() << "tile " << tile << ", s_k " << s_k);
+            expect_matches_reference({s_k}, 64, 64, true, kScale, {tile, 1});
+        }
 }
 
 TEST_F(MlaDecode, HeadCounts)
 {
-    for(int nhead : {1, 8, 12, 16, 24, 32, 48, 64, 96, 128})
-    {
-        SCOPED_TRACE(nhead);
-        expect_matches_reference({333}, nhead);
-    }
+    for(int tile : kTiles)
+        for(int nhead : {1, 8, 12, 16, 24, 32, 48, 64, 96, 128})
+        {
+            SCOPED_TRACE(testing::Message() << "tile " << tile << ", nhead " << nhead);
+            expect_matches_reference({333}, nhead, 64, true, kScale, {tile, 0});
+        }
 }
 
 TEST_F(MlaDecode, UnevenBatchWithEmptySequence)
@@ -85,27 +90,32 @@ TEST_F(MlaDecode, WithoutLse) { expect_matches_reference({700, 20}, 64, 64, fals
 // 17 is lowered to 16.
 TEST_F(MlaDecode, SplitCounts)
 {
-    for(int n : {1, 2, 3, 4, 5, 8, 9, 15, 16, 17, 32, 48, 64, 128, 256})
-    {
-        SCOPED_TRACE(n);
-        expect_matches_reference({9000}, 24, 64, true, kScale, n);
-    }
+    for(int tile : kTiles)
+        for(int n : {1, 2, 3, 4, 5, 8, 9, 15, 16, 17, 32, 48, 64, 128, 256})
+        {
+            SCOPED_TRACE(testing::Message() << "tile " << tile << ", splits " << n);
+            expect_matches_reference({4000}, 72, 64, true, kScale, {tile, n});
+        }
 }
 
 // More splits than token tiles: some splits, and whole clusters, have no token.
 TEST_F(MlaDecode, EmptySplits)
 {
-    for(int n : {4, 16, 32, 64})
-    {
-        SCOPED_TRACE(n);
-        expect_matches_reference({0, 1, 40, 700}, 16, 64, true, kScale, n);
-    }
+    for(int tile : kTiles)
+        for(int n : {4, 16, 32, 64})
+        {
+            SCOPED_TRACE(testing::Message() << "tile " << tile << ", splits " << n);
+            expect_matches_reference({0, 1, 40, 700}, 16, 64, true, kScale, {tile, n});
+        }
 }
 
 TEST_F(MlaDecode, LargeScaleWithSplits)
 {
-    expect_matches_reference({4096}, 16, 64, true, 4.f, 16);
-    expect_matches_reference({4096}, 16, 64, true, 4.f, 64);
+    for(int tile : kTiles)
+    {
+        expect_matches_reference({4096}, 16, 64, true, 4.f, {tile, 16});
+        expect_matches_reference({4096}, 16, 64, true, 4.f, {tile, 64});
+    }
 }
 
 // The counters of the clusters are back at zero after a launch: the workspace is cleared once.
@@ -117,7 +127,7 @@ TEST_F(MlaDecode, RepeatedLaunchesShareTheWorkspace)
     auto o_ref   = p.make_o();
     auto lse_ref = p.make_lse();
     const ck_tile::stream_config config{nullptr, true, 0, 3, 5};
-    ASSERT_GE(run_mla_decode(p, 32, true, config, o, lse).time_ms, 0.f);
+    ASSERT_GE(run_mla_decode(p, {16, 32}, true, config, o, lse).time_ms, 0.f);
     p.run_reference(o_ref, lse_ref);
     EXPECT_TRUE(check_mla_decode(o, lse, true, o_ref, lse_ref));
 }
@@ -128,9 +138,10 @@ TEST_F(MlaDecode, LargeScale) { expect_matches_reference({1024}, 16, 64, true, 4
 TEST_F(MlaDecode, UnsupportedArgumentsAreRejected)
 {
     const auto expect_rejected = [](const mla_decode_problem& p) {
-        auto o         = p.make_o();
-        auto lse       = p.make_lse();
-        const auto run = run_mla_decode(p, 0, true, ck_tile::stream_config{nullptr, false}, o, lse);
+        auto o   = p.make_o();
+        auto lse = p.make_lse();
+        const auto run =
+            run_mla_decode(p, {}, true, ck_tile::stream_config{nullptr, false}, o, lse);
         EXPECT_LT(run.time_ms, 0.f);
         EXPECT_FALSE(run.reason.empty());
     };

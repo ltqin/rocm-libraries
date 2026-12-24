@@ -146,30 +146,33 @@ struct MlaDecodeKernel
     {
         constexpr index_t kDims  = 8; // that a lane holds of a step
         constexpr index_t kSteps = BlockResult::kSteps;
-        static_assert(sizeof(result.o[0]) == kDims * sizeof(float));
+        static_assert(sizeof(result.group[0].o[0]) == kDims * sizeof(float));
 
         const index_t lane = get_lane_id();
-        const index_t row  = row_begin + (lane & 15);
-        if(row >= num_rows)
-            return;
+        static_for<0, BlockResult::kGroups, 1>{}([&](auto g) {
+            const auto& part  = result.group[g];
+            const index_t row = row_begin + BlockResult::FirstRow(g) + (lane & 15);
+            if(row >= num_rows)
+                return;
 
-        // without a visible token the row sum is 0 and so is O
-        const float rcp = result.row_sum > 0.f ? 1.f / result.row_sum : 0.f;
-        ODataType* o_at =
-            o + row * kHdimV + get_warp_id() * kSteps * 2 * kDims + (lane >> 4) * kDims;
-        static_for<0, kSteps, 1>{}([&](auto i) {
-            thread_buffer<ODataType, kDims> v;
-            static_for<0, kDims, 1>{}(
-                [&](auto j) { v(j) = type_convert<ODataType>(result.o[i][index_t{j}] * rcp); });
-            __builtin_memcpy(o_at + i * 2 * kDims, &v, sizeof(v));
+            // without a visible token the row sum is 0 and so is O
+            const float rcp = part.row_sum > 0.f ? 1.f / part.row_sum : 0.f;
+            ODataType* o_at =
+                o + row * kHdimV + BlockResult::FirstStep() * 2 * kDims + (lane >> 4) * kDims;
+            static_for<0, kSteps, 1>{}([&](auto i) {
+                thread_buffer<ODataType, kDims> v;
+                static_for<0, kDims, 1>{}(
+                    [&](auto j) { v(j) = type_convert<ODataType>(part.o[i][index_t{j}] * rcp); });
+                __builtin_memcpy(o_at + i * 2 * kDims, &v, sizeof(v));
+            });
+
+            if(lse != nullptr && BlockResult::StoresLse() && lane < 16)
+            {
+                constexpr float kLn2 = static_cast<float>(1.0 / C_LOG2E);
+                lse[row]             = part.row_sum > 0.f ? part.row_max * kLn2 + log(part.row_sum)
+                                                          : -numeric<float>::infinity();
+            }
         });
-
-        if(lse != nullptr && get_thread_id() < 16)
-        {
-            constexpr float kLn2 = static_cast<float>(1.0 / C_LOG2E);
-            lse[row] = result.row_sum > 0.f ? result.row_max * kLn2 + log(result.row_sum)
-                                            : -numeric<float>::infinity();
-        }
     }
 
     // Leaves the split's partial result in the workspace and, with the other splits of the tile,

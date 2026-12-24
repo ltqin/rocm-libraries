@@ -207,13 +207,13 @@ inline mla_decode_problem load_mla_decode_problem(const std::string& dir)
 
 struct mla_decode_run
 {
-    float time_ms               = -1.f; // negative if not supported
-    ck_tile::index_t num_splits = 0;
+    float time_ms = -1.f; // negative if not supported
+    mla_decode_plan plan{};
     std::string reason;
 };
 
 inline mla_decode_run run_mla_decode(const mla_decode_problem& p,
-                                     ck_tile::index_t num_kv_splits,
+                                     mla_decode_plan forced, // 0: chosen by the library
                                      bool has_lse,
                                      const ck_tile::stream_config& config,
                                      ck_tile::HostTensor<ck_tile::bf16_t>& o,
@@ -261,13 +261,14 @@ inline mla_decode_run run_mla_decode(const mla_decode_problem& p,
     args.page_size         = p.page_size;
     args.num_kv_indices    = static_cast<ck_tile::index_t>(p.kv_indices.size());
     args.max_seqlen_k      = p.max_seqlen_k();
-    args.num_kv_splits     = num_kv_splits;
+    args.num_kv_splits     = forced.num_splits;
+    args.rows_per_tile     = forced.rows_per_tile;
     args.sm_scale          = p.sm_scale;
     args.causal            = p.causal;
 
     const auto limits = mla_decode_get_limits();
     mla_decode_run r;
-    r.num_splits = mla_decode_get_num_splits(args, limits);
+    r.plan = mla_decode_get_plan(args, limits);
 
     const std::size_t workspace_bytes = mla_decode_get_workspace_size(args, limits);
     ck_tile::DeviceMem workspace(std::max<std::size_t>(workspace_bytes, 4));

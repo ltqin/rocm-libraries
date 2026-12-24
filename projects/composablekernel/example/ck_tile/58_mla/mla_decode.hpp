@@ -40,9 +40,12 @@ struct mla_decode_args
     // Longest sequence in tokens, 0 if the caller does not know it: the split count then follows
     // the mean length.
     ck_tile::index_t max_seqlen_k;
-    // KV splits per sequence, 0 to let mla_decode_get_num_splits choose. A count the kernel cannot
+    // KV splits per sequence, 0 to let mla_decode_get_plan choose. A count the kernel cannot
     // combine is lowered to the next one it can.
     ck_tile::index_t num_kv_splits;
+    // Rows (query token, head) of a workgroup's tile: 16, 32 or 64, 0 to let mla_decode_get_plan
+    // choose.
+    ck_tile::index_t rows_per_tile;
 
     // Never derived from the 576 dims: it is mscale^2 / sqrt(qk_nope_head_dim + qk_rope_head_dim)
     // of the model's own heads.
@@ -65,19 +68,19 @@ struct mla_decode_limits
 // of the current device
 mla_decode_limits mla_decode_get_limits();
 
-// Rows (query token, head) of a workgroup's tile and tokens of a page the kernels step by.
-inline constexpr ck_tile::index_t kMlaRowsPerTile       = 16;
+// How a call is cut into workgroups.
+struct mla_decode_plan
+{
+    ck_tile::index_t rows_per_tile;
+    ck_tile::index_t num_splits;
+};
+
 inline constexpr ck_tile::index_t kMlaMinTokensPerSplit = 64;
 // A tile's splits form one cluster, or up to kMlaMaxClusters clusters of kMlaClusterSplits.
 inline constexpr ck_tile::index_t kMlaClusterSplits = 16;
 inline constexpr ck_tile::index_t kMlaMaxClusters   = 16;
 
-inline ck_tile::index_t mla_decode_get_num_row_tiles(const mla_decode_args& a)
-{
-    return ck_tile::integer_divide_ceil(a.nhead * a.max_seqlen_q, kMlaRowsPerTile);
-}
-
-// The largest split count at most n that the kernel can combine.
+// The largest split count at most n that the kernels can combine.
 inline ck_tile::index_t mla_decode_legal_num_splits(ck_tile::index_t n,
                                                     ck_tile::index_t max_cluster)
 {
@@ -89,23 +92,35 @@ inline ck_tile::index_t mla_decode_legal_num_splits(ck_tile::index_t n,
     return std::min(n / kMlaClusterSplits, kMlaMaxClusters) * kMlaClusterSplits;
 }
 
-// One workgroup per CU, as far as the sequences are long enough to cut.
-inline ck_tile::index_t mla_decode_get_num_splits(const mla_decode_args& a,
-                                                  const mla_decode_limits& limits)
+// Small tiles spread few rows over many CUs but read the KV once per 16 rows: they are for launches
+// that leave CUs idle otherwise. The splits then fill the device with one workgroup per CU, as far
+// as the sequences are long enough to cut.
+inline mla_decode_plan mla_decode_get_plan(const mla_decode_args& a,
+                                           const mla_decode_limits& limits)
 {
-    ck_tile::index_t n = a.num_kv_splits;
-    if(n <= 0)
+    const int64_t rows  = static_cast<int64_t>(a.nhead) * a.max_seqlen_q;
+    const auto tiles_of = [&](int64_t rows_per_tile) {
+        return std::max<int64_t>(a.batch * ck_tile::integer_divide_ceil(rows, rows_per_tile), 1);
+    };
+
+    mla_decode_plan plan{a.rows_per_tile, a.num_kv_splits};
+    if(plan.rows_per_tile <= 0)
     {
-        const int64_t tokens    = a.max_seqlen_k > 0 ? static_cast<int64_t>(a.max_seqlen_k)
-                                                     : static_cast<int64_t>(a.num_kv_indices) *
-                                                        a.page_size / std::max(a.batch, 1);
-        const int64_t by_tokens = tokens / kMlaMinTokensPerSplit;
-        const int64_t by_cus =
-            limits.num_cu /
-            std::max<int64_t>(static_cast<int64_t>(a.batch) * mla_decode_get_num_row_tiles(a), 1);
-        n = static_cast<ck_tile::index_t>(std::min(by_tokens, by_cus));
+        plan.rows_per_tile = 16;
+        // tiles of 64 tokens need such pages
+        if(a.page_size % 64 == 0 && rows > 16 && tiles_of(16) * 8 > limits.num_cu)
+            plan.rows_per_tile = rows > 32 ? 64 : 32;
     }
-    return mla_decode_legal_num_splits(n, limits.max_cluster_size);
+    if(plan.num_splits <= 0)
+    {
+        const int64_t tokens = a.max_seqlen_k > 0 ? static_cast<int64_t>(a.max_seqlen_k)
+                                                  : static_cast<int64_t>(a.num_kv_indices) *
+                                                        a.page_size / std::max(a.batch, 1);
+        plan.num_splits      = static_cast<ck_tile::index_t>(std::min<int64_t>(
+            tokens / kMlaMinTokensPerSplit, limits.num_cu / tiles_of(plan.rows_per_tile)));
+    }
+    plan.num_splits = mla_decode_legal_num_splits(plan.num_splits, limits.max_cluster_size);
+    return plan;
 }
 
 // Bytes of workspace the call needs, 0 without splits.

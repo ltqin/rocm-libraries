@@ -20,6 +20,7 @@ auto create_args(int argc, char* argv[])
         .insert("causal", "1", "query i of n sees the first s_k - n + i + 1 tokens")
         .insert("lse", "1", "0: no LSE output, 1: store the LSE")
         .insert("num_splits", "0", "KV splits per sequence, 0 lets the library choose")
+        .insert("tile", "0", "rows per tile: 16, 32 or 64, 0 lets the library choose")
         .insert("warmup", "5", "number of launches before the timed ones")
         .insert("repeat", "20", "number of timed launches")
         .insert("seed", "11939", "random seed")
@@ -77,7 +78,12 @@ int main(int argc, char* argv[])
                                         true};
     const bool has_lse = arg_parser.get_bool("lse");
     const auto run     = run_mla_decode(
-        problem, arg_parser.get_int("num_splits"), has_lse, config, o_host, lse_host);
+        problem,
+        mla_decode_plan{arg_parser.get_int("tile"), arg_parser.get_int("num_splits")},
+        has_lse,
+        config,
+        o_host,
+        lse_host);
     if(run.time_ms < 0)
         std::cout << "not supported yet: " << run.reason << std::endl;
     else
@@ -88,9 +94,9 @@ int main(int argc, char* argv[])
         const double gflop =
             tokens * problem.nhead * problem.max_seqlen_q() * (kMlaHdimQK + kMlaHdimV) * 2 * 1e-9;
         const double sec = run.time_ms * 1e-3;
-        std::cout << "splits:" << run.num_splits << ", " << run.time_ms * 1e3 << " us, "
-                  << gflop / sec * 1e-3 << " TFlops, " << gb / sec * 1e-3 << " TB/s KV"
-                  << std::endl;
+        std::cout << "splits:" << run.plan.num_splits << ", tile:" << run.plan.rows_per_tile << ", "
+                  << run.time_ms * 1e3 << " us, " << gflop / sec * 1e-3 << " TFlops, "
+                  << gb / sec * 1e-3 << " TB/s KV" << std::endl;
     }
 
     if(arg_parser.get_int("v") == 0)

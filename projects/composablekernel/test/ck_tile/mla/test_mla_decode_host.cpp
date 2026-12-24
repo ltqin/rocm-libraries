@@ -142,56 +142,70 @@ TEST(MlaDecodeReference, NothingVisibleGivesZeroAndMinusInf)
     EXPECT_TRUE(std::isfinite(r.lse(4, 0)));
 }
 
-TEST(MlaDecodeSplits, FillTheDevice)
+TEST(MlaDecodePlan, SplitsFillTheDevice)
 {
-    // 64 heads are 4 row tiles
-    EXPECT_EQ(mla_decode_get_num_splits(make_args(1, 64, 1, 32768), kFullDevice), 64);
-    EXPECT_EQ(mla_decode_get_num_splits(make_args(8, 64, 1, 8192), kFullDevice), 8);
-    EXPECT_EQ(mla_decode_get_num_splits(make_args(64, 64, 1, 8192), kFullDevice), 1);
-    EXPECT_EQ(mla_decode_get_num_splits(make_args(256, 16, 1, 8192), kFullDevice), 1);
-    EXPECT_EQ(mla_decode_get_num_splits(make_args(1, 16, 1, 1 << 20), kFullDevice), 256);
+    const auto expect_plan = [](const mla_decode_args& a, int rows_per_tile, int num_splits) {
+        const auto plan = mla_decode_get_plan(a, kFullDevice);
+        EXPECT_EQ(plan.rows_per_tile, rows_per_tile);
+        EXPECT_EQ(plan.num_splits, num_splits);
+    };
+    // few rows: 64 heads are 4 small tiles
+    expect_plan(make_args(1, 64, 1, 32768), 16, 64);
+    expect_plan(make_args(1, 16, 1, 1 << 20), 16, 256);
+    // many rows: a tile takes 64 heads
+    expect_plan(make_args(64, 64, 1, 8192), 64, 4);
+    expect_plan(make_args(256, 128, 1, 8192), 64, 1);
 }
 
-TEST(MlaDecodeSplits, ShortSequencesAreCutLess)
+TEST(MlaDecodePlan, ShortSequencesAreCutLess)
 {
-    EXPECT_EQ(mla_decode_get_num_splits(make_args(1, 16, 1, 1), kFullDevice), 1);
-    EXPECT_EQ(mla_decode_get_num_splits(make_args(1, 16, 1, 640), kFullDevice), 10);
+    EXPECT_EQ(mla_decode_get_plan(make_args(1, 16, 1, 1), kFullDevice).num_splits, 1);
+    EXPECT_EQ(mla_decode_get_plan(make_args(1, 16, 1, 640), kFullDevice).num_splits, 10);
+}
+
+// Pages of 32 tokens rule the tiles of 64 out.
+TEST(MlaDecodePlan, SmallPagesTakeTheSmallTile)
+{
+    auto a      = make_args(64, 64, 1, 8192);
+    a.page_size = 32;
+    EXPECT_EQ(mla_decode_get_plan(a, kFullDevice).rows_per_tile, 16);
 }
 
 // Past one cluster only whole clusters can be combined.
-TEST(MlaDecodeSplits, OnlyCombinableCounts)
+TEST(MlaDecodePlan, OnlyCombinableCounts)
 {
     for(int n = 1; n <= 300; ++n)
     {
         auto a          = make_args(1, 16, 1, 1 << 20);
         a.num_kv_splits = n;
-        const int s     = mla_decode_get_num_splits(a, kFullDevice);
+        const int s     = mla_decode_get_plan(a, kFullDevice).num_splits;
         EXPECT_LE(s, n);
         EXPECT_LE(s, kMlaClusterSplits * kMlaMaxClusters);
         EXPECT_TRUE(s <= kMlaClusterSplits || s % kMlaClusterSplits == 0) << n;
     }
 }
 
-TEST(MlaDecodeSplits, SmallClustersBoundTheCount)
+TEST(MlaDecodePlan, SmallClustersBoundTheCount)
 {
     const auto a = make_args(1, 16, 1, 1 << 20);
-    EXPECT_EQ(mla_decode_get_num_splits(a, {256, 8}), 8);
-    EXPECT_EQ(mla_decode_get_num_splits(a, {256, 1}), 1);
+    EXPECT_EQ(mla_decode_get_plan(a, {256, 8}).num_splits, 8);
+    EXPECT_EQ(mla_decode_get_plan(a, {256, 1}).num_splits, 1);
 }
 
-TEST(MlaDecodeSplits, UnknownLengthUsesTheMean)
+TEST(MlaDecodePlan, UnknownLengthUsesTheMean)
 {
     auto a         = make_args(2, 16, 1, 640);
     a.max_seqlen_k = 0;
-    EXPECT_EQ(mla_decode_get_num_splits(a, kFullDevice), 10);
+    EXPECT_EQ(mla_decode_get_plan(a, kFullDevice).num_splits, 10);
 }
 
 TEST(MlaDecodeWorkspace, HoldsPartialsAndCounters)
 {
     auto a          = make_args(2, 24, 1, 8192);
+    a.rows_per_tile = 16;
     a.num_kv_splits = 1;
     EXPECT_EQ(mla_decode_get_workspace_size(a, kFullDevice), 0u);
-    // 24 heads take 2 row tiles of 16
+    // 24 heads take 2 tiles of 16 rows
     a.num_kv_splits = 16;
     EXPECT_EQ(mla_decode_get_workspace_size(a, kFullDevice),
               std::size_t{2 * 2 * 16 * 16} * (1024 + 4) + 2 * 2 * 16 * 4);

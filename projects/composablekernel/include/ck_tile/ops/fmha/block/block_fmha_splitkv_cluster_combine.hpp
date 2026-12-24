@@ -189,7 +189,7 @@ struct BlockFmhaSplitKVClusterCombine
     {
         constexpr index_t kDims    = kDimsPerThread;
         constexpr index_t kThreads = kThreadsPerRow;
-        static_assert(kM0 <= kMaxShares && kNumThreads % kThreads == 0);
+        static_assert(kNumThreads % kThreads == 0);
         static_assert(std::is_same_v<OaccDataType, float> && std::is_same_v<LSEDataType, float>);
         // rows the block takes at once, and the most a share has
         constexpr index_t kRowSlots = kNumThreads / kThreads;
@@ -218,117 +218,126 @@ struct BlockFmhaSplitKVClusterCombine
 
         using OaccVec = ext_vector_t<OaccDataType, kDims>;
         using PartVec = thread_buffer<FinalODataType, kDims>;
-        LSEDataType lse[kRows][kParts];
-        PartVec part[kRows][kParts];
-        // The byte offset of every load, all set up ahead of the first one: a load that had to
-        // wait for the address register of the one before it would follow it only then.
-        uint32_t lse_at[kRows][kParts];
-        uint32_t o_at[kRows][kParts];
-        static_for<0, kRows, 1>{}([&](auto j) {
-            // rows past the share read its last row again and are not stored
-            const index_t i_row = i_m0 + min(row0 + j * kRowSlots + i_slot, row_end - 1);
-            static_for<0, kParts, 1>{}([&](auto s) {
-                const index_t i_s = min(index_t{s}, num_parts - 1);
-                lse_at[j][s] =
-                    (i_s * lse_step + i_row * parts.row_stride_lse) * sizeof(LSEDataType);
-                // the thread's dims in the row of partial i_s
-                o_at[j][s] = (i_s * o_step + i_row * parts.row_stride_o) * kOaccBytes +
-                             i_d * sizeof(FinalODataType);
+        // A batch of rows at a time: the partials of all rows of a tall tile would not fit in
+        // registers.
+        constexpr index_t kBatch = min(kRows, max(index_t{1}, 2 * kMaxShares / kParts));
+        for(index_t j0 = 0; j0 < kRows; j0 += kBatch)
+        {
+            LSEDataType lse[kBatch][kParts];
+            PartVec part[kBatch][kParts];
+            // The byte offset of every load, all set up ahead of the first one: a load that had to
+            // wait for the address register of the one before it would follow it only then.
+            uint32_t lse_at[kBatch][kParts];
+            uint32_t o_at[kBatch][kParts];
+            static_for<0, kBatch, 1>{}([&](auto j) {
+                // rows past the share read its last row again and are not stored
+                const index_t i_row = i_m0 + min(row0 + (j0 + j) * kRowSlots + i_slot, row_end - 1);
+                static_for<0, kParts, 1>{}([&](auto s) {
+                    const index_t i_s = min(index_t{s}, num_parts - 1);
+                    lse_at[j][s] =
+                        (i_s * lse_step + i_row * parts.row_stride_lse) * sizeof(LSEDataType);
+                    // the thread's dims in the row of partial i_s
+                    o_at[j][s] = (i_s * o_step + i_row * parts.row_stride_o) * kOaccBytes +
+                                 i_d * sizeof(FinalODataType);
+                });
             });
-        });
-        __builtin_amdgcn_sched_barrier(0);
-        static_for<0, kRows, 1>{}([&](auto j) {
-            static_for<0, kParts, 1>{}([&](auto s) {
-                if constexpr(kDeviceScope)
+            __builtin_amdgcn_sched_barrier(0);
+            static_for<0, kBatch, 1>{}([&](auto j) {
+                static_for<0, kParts, 1>{}([&](auto s) {
+                    if constexpr(kDeviceScope)
+                    {
+                        constexpr auto kScope  = amd_buffer_coherence_enum::DEVICE;
+                        const auto o_acc_res   = make_wave_buffer_resource(o_acc);
+                        const auto lse_acc_res = make_wave_buffer_resource(lse_acc);
+                        lse[j][s]              = amd_buffer_load_impl<LSEDataType, 1, kScope>(
+                            lse_acc_res, lse_at[j][s], 0)[number<0>{}];
+                        part[j][s] = amd_buffer_load_impl<FinalODataType, kDims, kScope>(
+                            o_acc_res, o_at[j][s], 0);
+                    }
+                    else
+                    {
+                        __builtin_memcpy(&lse[j][s],
+                                         reinterpret_cast<const char*>(lse_acc) + lse_at[j][s],
+                                         sizeof(LSEDataType));
+                        __builtin_memcpy(&part[j][s],
+                                         reinterpret_cast<const char*>(o_acc) + o_at[j][s],
+                                         sizeof(PartVec));
+                    }
+                });
+            });
+            __builtin_amdgcn_sched_barrier(0);
+
+            static_for<0, kBatch, 1>{}([&](auto j) {
+                const index_t row = row0 + (j0 + j) * kRowSlots + i_slot;
+                if(row >= row_end)
+                    return;
+                const index_t i_row = i_m0 + row;
+
+                LSEDataType lse_max = -numeric<LSEDataType>::infinity();
+                static_for<0, kParts, 1>{}([&](auto s) {
+                    lse[j][s] = s < num_parts ? lse[j][s] : -numeric<LSEDataType>::infinity();
+                    lse_max   = max(lse_max, lse[j][s]);
+                });
+                // a row without keys in any partial is all zeros
+                const bool empty = lse_max == -numeric<LSEDataType>::infinity();
+                LSEDataType sum  = 0;
+                OaccVec acc      = {};
+                static_for<0, kParts, 1>{}([&](auto s) {
+                    const LSEDataType w =
+                        empty ? LSEDataType(0)
+                              : ck_tile::exp2((lse[j][s] - lse_max) * log2e_v<LSEDataType>);
+                    sum += w;
+                    OaccVec p = {};
+                    static_for<0, kDims, 1>{}([&](auto d) {
+                        p[decltype(d)::value] = type_convert<OaccDataType>(part[j][s][d]);
+                    });
+                    acc += w * p;
+                });
+                const LSEDataType rcp = empty ? LSEDataType(0) : LSEDataType(1) / sum;
+                // taken only where the lse is stored
+                const auto lse_row = [&]() {
+                    return empty ? lse_max : ck_tile::log(sum) + lse_max;
+                };
+
+                if constexpr(kToOutput)
                 {
-                    constexpr auto kScope  = amd_buffer_coherence_enum::DEVICE;
-                    const auto o_acc_res   = make_wave_buffer_resource(o_acc);
-                    const auto lse_acc_res = make_wave_buffer_resource(lse_acc);
-                    lse[j][s]              = amd_buffer_load_impl<LSEDataType, 1, kScope>(
-                        lse_acc_res, lse_at[j][s], 0)[number<0>{}];
-                    part[j][s] = amd_buffer_load_impl<FinalODataType, kDims, kScope>(
-                        o_acc_res, o_at[j][s], 0);
+                    FinalODataType o_row[kDims];
+                    static_for<0, kDims, 1>{}([&](auto d) {
+                        o_row[d] = type_convert<FinalODataType>(acc[decltype(d)::value] * rcp);
+                    });
+                    __builtin_memcpy(out.o + static_cast<long_index_t>(i_row) * out.row_stride_o +
+                                         i_d,
+                                     o_row,
+                                     sizeof(o_row));
+
+                    if(out.lse != nullptr && i_d == 0)
+                        out.lse[static_cast<long_index_t>(i_row) * out.row_stride_lse] = lse_row();
                 }
                 else
                 {
-                    __builtin_memcpy(&lse[j][s],
-                                     reinterpret_cast<const char*>(lse_acc) + lse_at[j][s],
-                                     sizeof(LSEDataType));
-                    __builtin_memcpy(&part[j][s],
-                                     reinterpret_cast<const char*>(o_acc) + o_at[j][s],
-                                     sizeof(PartVec));
+                    // Only this workgroup reads the rows it writes to the slot, and it has issued
+                    // those loads.
+                    const auto o_acc_res   = make_wave_buffer_resource(o_acc);
+                    const auto lse_acc_res = make_wave_buffer_resource(lse_acc);
+                    PartVec v;
+                    static_for<0, kDims, 1>{}([&](auto d) {
+                        v[d] = type_convert<FinalODataType>(acc[decltype(d)::value] * rcp);
+                    });
+                    amd_buffer_store_impl<FinalODataType, kDims, amd_buffer_coherence_enum::DEVICE>(
+                        v,
+                        o_acc_res,
+                        i_row * parts.row_stride_o * kOaccBytes + i_d * sizeof(FinalODataType),
+                        0);
+                    if(i_d == 0)
+                    {
+                        thread_buffer<LSEDataType, 1> l;
+                        l[number<0>{}] = lse_row();
+                        amd_buffer_store_impl<LSEDataType, 1, amd_buffer_coherence_enum::DEVICE>(
+                            l, lse_acc_res, i_row * parts.row_stride_lse * sizeof(LSEDataType), 0);
+                    }
                 }
             });
-        });
-        __builtin_amdgcn_sched_barrier(0);
-
-        static_for<0, kRows, 1>{}([&](auto j) {
-            const index_t row = row0 + j * kRowSlots + i_slot;
-            if(row >= row_end)
-                return;
-            const index_t i_row = i_m0 + row;
-
-            LSEDataType lse_max = -numeric<LSEDataType>::infinity();
-            static_for<0, kParts, 1>{}([&](auto s) {
-                lse[j][s] = s < num_parts ? lse[j][s] : -numeric<LSEDataType>::infinity();
-                lse_max   = max(lse_max, lse[j][s]);
-            });
-            // a row without keys in any partial is all zeros
-            const bool empty = lse_max == -numeric<LSEDataType>::infinity();
-            LSEDataType sum  = 0;
-            OaccVec acc      = {};
-            static_for<0, kParts, 1>{}([&](auto s) {
-                const LSEDataType w =
-                    empty ? LSEDataType(0)
-                          : ck_tile::exp2((lse[j][s] - lse_max) * log2e_v<LSEDataType>);
-                sum += w;
-                OaccVec p = {};
-                static_for<0, kDims, 1>{}([&](auto d) {
-                    p[decltype(d)::value] = type_convert<OaccDataType>(part[j][s][d]);
-                });
-                acc += w * p;
-            });
-            const LSEDataType rcp = empty ? LSEDataType(0) : LSEDataType(1) / sum;
-            // taken only where the lse is stored
-            const auto lse_row = [&]() { return empty ? lse_max : ck_tile::log(sum) + lse_max; };
-
-            if constexpr(kToOutput)
-            {
-                FinalODataType o_row[kDims];
-                static_for<0, kDims, 1>{}([&](auto d) {
-                    o_row[d] = type_convert<FinalODataType>(acc[decltype(d)::value] * rcp);
-                });
-                __builtin_memcpy(out.o + static_cast<long_index_t>(i_row) * out.row_stride_o + i_d,
-                                 o_row,
-                                 sizeof(o_row));
-
-                if(out.lse != nullptr && i_d == 0)
-                    out.lse[static_cast<long_index_t>(i_row) * out.row_stride_lse] = lse_row();
-            }
-            else
-            {
-                // Only this workgroup reads the rows it writes to the slot, and it has issued
-                // those loads.
-                const auto o_acc_res   = make_wave_buffer_resource(o_acc);
-                const auto lse_acc_res = make_wave_buffer_resource(lse_acc);
-                PartVec v;
-                static_for<0, kDims, 1>{}([&](auto d) {
-                    v[d] = type_convert<FinalODataType>(acc[decltype(d)::value] * rcp);
-                });
-                amd_buffer_store_impl<FinalODataType, kDims, amd_buffer_coherence_enum::DEVICE>(
-                    v,
-                    o_acc_res,
-                    i_row * parts.row_stride_o * kOaccBytes + i_d * sizeof(FinalODataType),
-                    0);
-                if(i_d == 0)
-                {
-                    thread_buffer<LSEDataType, 1> l;
-                    l[number<0>{}] = lse_row();
-                    amd_buffer_store_impl<LSEDataType, 1, amd_buffer_coherence_enum::DEVICE>(
-                        l, lse_acc_res, i_row * parts.row_stride_lse * sizeof(LSEDataType), 0);
-                }
-            }
-        });
+        }
     }
 #endif
 };
