@@ -67,7 +67,7 @@ struct MlaDecodeKernel
         index_t batch;
         index_t nhead;
         index_t max_rows;   // nhead times the query tokens of the sequence with the most
-        index_t page_size;  // a multiple of Pipeline::kN0
+        index_t page_size;  // a multiple of Pipeline::kBlockTokens unless kGathersTokens
         index_t num_splits; // up to kMaxClusterSplits, or up to that many times kMaxClusterSplits
         float scale_log2;   // softmax scale * log2(e)
         bool causal;        // query i of n does not see the last n - 1 - i <= kMaxHidden tokens

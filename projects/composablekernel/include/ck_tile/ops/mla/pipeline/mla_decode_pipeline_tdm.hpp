@@ -35,7 +35,8 @@ struct MlaDecodePipelineTdm : MlaDecodeTdmBase<Problem_>
     using typename Base::QRows;
     using typename Base::TokenRange;
 
-    static_assert((kM0 == 16 || kM0 == 32 || kM0 == 64) && kN0 == 16 * kNumWaves && kNumWaves == 4);
+    static_assert((kM0 == 16 || kM0 == 32 || kM0 == 64) && kN0 == Base::kBlockTokens * kNumWaves &&
+                  kNumWaves == 4);
 
     static constexpr index_t kGroups     = kM0 / 16; // of 16 rows
     static constexpr index_t kStages     = 4;
@@ -104,20 +105,20 @@ struct MlaDecodePipelineTdm : MlaDecodeTdmBase<Problem_>
         const auto first_token = [&](index_t i_tile) {
             return range.begin + i_tile * kN0 + i_wave * 16;
         };
-        typename Base::PageWalk next(range, first_token(0));
+        typename Base::TokenWalk next(range, first_token(0));
         const auto issue_tile = [&](index_t i_tile) {
-            Base::template IssueTokens<16>(next, tile_at(i_tile) + i_wave * kBlockBytes);
+            Base::IssueTokens(next, tile_at(i_tile) + i_wave * kBlockBytes);
         };
-        const auto wait_transfers = [](index_t in_flight) {
+        const auto wait_blocks = [](index_t in_flight) {
             static_for<0, kStages, 1>{}([&](auto i) {
                 if(in_flight == i)
-                    s_wait_tensorcnt<i>();
+                    s_wait_tensorcnt<i * Base::kTransfersPerBlock>();
             });
         };
         // Until the wave's part of tile i_tile is in LDS; tiles up to i_tile + 1, and the first
         // kStages - 1, have been issued.
         const auto wait_tile = [&](index_t i_tile) {
-            wait_transfers(min(num_tiles - 1, max(i_tile + 1, kStages - 2)) - i_tile);
+            wait_blocks(min(num_tiles - 1, max(i_tile + 1, kStages - 2)) - i_tile);
         };
 
         // Q comes through the buffer of tile kStages - 1, which is issued in round 1: one copy that
@@ -140,7 +141,7 @@ struct MlaDecodePipelineTdm : MlaDecodeTdmBase<Problem_>
                 next.Advance(kN0);
             }
         });
-        wait_transfers(min(num_tiles, kStages - 1));
+        wait_blocks(min(num_tiles, kStages - 1));
         block_sync_lds();
 
         // O and the row sum are relative to 2^row_max; the sum is that of the wave's own tokens.
@@ -300,7 +301,7 @@ struct MlaDecodePipelineTdm : MlaDecodeTdmBase<Problem_>
                     if constexpr(kHasQK && j == 0)
                     {
                         if constexpr(kSteady)
-                            s_wait_tensorcnt<1>();
+                            s_wait_tensorcnt<Base::kTransfersPerBlock>();
                         else
                             wait_tile(i_tile + 1);
                     }

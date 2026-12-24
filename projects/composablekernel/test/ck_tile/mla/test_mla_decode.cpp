@@ -85,12 +85,27 @@ TEST_F(MlaDecode, UnevenBatchWithEmptySequence)
     expect_matches_reference({0, 1, 63, 1000, 64, 0, 129}, 32);
 }
 
+// pages of whole blocks of 16 tokens, smaller ones and ones that blocks straddle
 TEST_F(MlaDecode, PageSizes)
 {
-    for(int page_size : {64, 128, 256})
+    for(int page_size : {1, 2, 3, 8, 16, 24, 32, 48, 64, 128, 256})
+        for(int tile : kTiles)
+            for(int n : {1, 5})
+            {
+                SCOPED_TRACE(testing::Message()
+                             << "page size " << page_size << ", tile " << tile << ", splits " << n);
+                expect_matches_reference({500, 97, 0, 1}, 64, page_size, true, kScale, {tile, n});
+            }
+}
+
+// Every token somewhere else in the cache, up to several clusters of splits.
+TEST_F(MlaDecode, SingleTokenPages)
+{
+    for(int s_k : {1, 15, 16, 17, 63, 64, 65, 255, 256, 257, 2048, 9000})
     {
-        SCOPED_TRACE(page_size);
-        expect_matches_reference({500, 97}, 16, page_size);
+        SCOPED_TRACE(s_k);
+        expect_matches_reference({s_k}, 16, 1);
+        expect_matches_reference({s_k, s_k + 3}, 64, 1);
     }
 }
 
@@ -193,7 +208,6 @@ TEST_F(MlaDecode, UnsupportedArgumentsAreRejected)
         EXPECT_LT(run.time_ms, 0.f);
         EXPECT_FALSE(run.reason.empty());
     };
-    expect_rejected(make_mla_decode_problem({1}, {100}, 16, 48, kScale, true, 1));
     expect_rejected(make_mla_decode_problem({1}, {100}, 129, 64, kScale, true, 1));
     expect_rejected(make_mla_decode_problem({65}, {100}, 16, 64, kScale, true, 1));
 }

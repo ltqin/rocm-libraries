@@ -55,8 +55,14 @@ struct MlaDecodeTdmBase
     static constexpr index_t kRowPitch    = kBoxCols * sizeof(KVDataType);
     static_assert(kRowPitch % 32 == 16);
 
-    // The tokens [begin, end) of a sequence; begin is a multiple of kN0. A page holds a multiple of
-    // kN0 tokens.
+    // A wave copies its tokens to LDS in blocks of this many, each by kTransfersPerBlock transfers.
+    static constexpr index_t kBlockTokens       = 16;
+    static constexpr bool kGathersTokens        = Problem::kGathersTokens;
+    static constexpr index_t kGatherRows        = 8; // of a transfer, with 32-bit row indices
+    static constexpr index_t kTransfersPerBlock = kGathersTokens ? kBlockTokens / kGatherRows : 1;
+
+    // The tokens [begin, end) of a sequence; begin is a multiple of kN0. Without kGathersTokens a
+    // page holds a multiple of kBlockTokens.
     struct TokenRange
     {
         const KVDataType* kv;
@@ -202,8 +208,15 @@ struct MlaDecodeTdmBase
     // rescaling O takes a multiply per output, and P up to 2^kMaxLead does no harm in bf16.
     static constexpr float kMaxLead = 8.f;
 
-    // The place in the page table of the next tokens to copy. The page id is read when the walk
-    // gets there, a transfer ahead of its use: the read has a memory latency.
+    // scalar load: the page table is uniform and read-only
+    CK_TILE_DEVICE static int32_t LoadPageId(const TokenRange& range, index_t i_page)
+    {
+        return *reinterpret_cast<const int32_t __attribute__((address_space(4)))*>(
+            reinterpret_cast<uintptr_t>(range.page_ids + i_page));
+    }
+
+    // The next block of tokens to copy. Its page id is read when the walk gets there, a transfer
+    // ahead of its use: the read has a memory latency.
     struct PageWalk
     {
         const TokenRange& range;
@@ -233,14 +246,62 @@ struct MlaDecodeTdmBase
         }
 
         private:
-        // scalar load: the page table is uniform and read-only. Tokens past the range have no page,
-        // and page 0 of the table stands in.
+        // tokens past the range have no page, and page 0 of the table stands in
         CK_TILE_DEVICE int32_t Load() const
         {
-            return *reinterpret_cast<const int32_t __attribute__((address_space(4)))*>(
-                reinterpret_cast<uintptr_t>(range.page_ids + (token < range.end ? i_page : 0)));
+            return LoadPageId(range, token < range.end ? i_page : 0);
         }
     };
+
+    // The same by the rows of the tokens in the KV cache, for pages of any size.
+    struct RowWalk
+    {
+        const TokenRange& range;
+        index_t token;
+        uint32_t rows[kBlockTokens];
+
+        // past the end of any cache: the transfer fills such a row with zeros
+        static constexpr uint32_t kNoRow     = 0xffffffff;
+        static constexpr uint32_t kCacheRows = 0x7fffffff;
+
+        CK_TILE_DEVICE RowWalk(const TokenRange& range_, index_t token_)
+            : range(range_), token(token_)
+        {
+            Load();
+        }
+        CK_TILE_DEVICE void Advance(index_t num_tokens)
+        {
+            token += num_tokens;
+            Load();
+        }
+
+        private:
+        CK_TILE_DEVICE void Load()
+        {
+            if(range.page_size == 1 && token + kBlockTokens <= range.end)
+            {
+                // one load of the whole block
+                static_for<0, kBlockTokens, 1>{}(
+                    [&](auto i) { rows[i] = LoadPageId(range, token + i); });
+                return;
+            }
+            index_t i_page  = token / range.page_size;
+            index_t in_page = token % range.page_size;
+            static_for<0, kBlockTokens, 1>{}([&](auto i) {
+                rows[i] = kNoRow;
+                if(token + i < range.end)
+                    rows[i] = LoadPageId(range, i_page) * range.page_size + in_page;
+                in_page += 1;
+                if(in_page == range.page_size)
+                {
+                    in_page = 0;
+                    i_page += 1;
+                }
+            });
+        }
+    };
+
+    using TokenWalk = std::conditional_t<kGathersTokens, RowWalk, PageWalk>;
 
     // Copies kRows rows of kHdimQK elements to LDS, kRowPitch apart, those from num_rows on as
     // zeros.
@@ -259,15 +320,31 @@ struct MlaDecodeTdmBase
             TDMConfig{}));
     }
 
-    // Copies the next kRows tokens of the walk to LDS, those past the range as zeros: their V must
-    // not reach PV even though their P is 0, since the cache may hold NaN there. They lie in one
-    // page.
-    template <index_t kRows>
+    // Copies the block of the walk to LDS, tokens past the range as zeros: their V must not reach
+    // PV even though their P is 0, since the cache may hold NaN there.
     CK_TILE_DEVICE static void IssueTokens(const PageWalk& at, LdsBytes lds)
     {
         const TokenRange& range = at.range;
         const long_index_t row  = static_cast<long_index_t>(at.page) * range.page_size + at.in_page;
-        IssueRows<kRows>(range.kv + row * kHdimQK, range.end - at.token, lds);
+        IssueRows<kBlockTokens>(range.kv + row * kHdimQK, range.end - at.token, lds);
+    }
+    CK_TILE_DEVICE static void IssueTokens(const RowWalk& at, LdsBytes lds)
+    {
+        const uint32_t dims[2]    = {kHdimQK, RowWalk::kCacheRows};
+        const uint64_t strides[2] = {kHdimQK, 0};
+        const uint16_t box[2]     = {kBoxCols, kGatherRows};
+        static_for<0, kTransfersPerBlock, 1>{}([&](auto i) {
+            const LdsBytes to = lds + i * kGatherRows * kRowPitch;
+            amd_tdm_load(TDMDescriptor<KVDataType, 2, true>(
+                at.range.kv,
+                reinterpret_cast<void*>(static_cast<uintptr_t>(reinterpret_cast<uint32_t>(to))),
+                dims,
+                strides,
+                box,
+                TDMConfig{},
+                at.rows + i * kGatherRows,
+                TDMGatherIndexSize::Row32bit_Index));
+        });
     }
 
     // The scores a lane holds of 16 tokens, -inf from token valid on.
