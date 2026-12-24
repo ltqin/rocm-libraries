@@ -135,7 +135,14 @@ inline mla_decode_problem make_mla_decode_problem(const std::vector<int32_t>& se
     p.q  = ck_tile::HostTensor<ck_tile::bf16_t>({p.total_q(), nhead, kMlaHdimQK});
     p.kv = ck_tile::HostTensor<ck_tile::bf16_t>({num_pages, page_size, 1, kMlaHdimQK});
     ck_tile::FillNormalDistribution<ck_tile::bf16_t>{0.f, 1.f, seed + 1}(p.q);
-    ck_tile::FillNormalDistribution<ck_tile::bf16_t>{0.f, 1.f, seed + 2}(p.kv);
+    // Drawing billions of values takes minutes: a large cache repeats its first pages.
+    const std::size_t page_elements = static_cast<std::size_t>(page_size) * kMlaHdimQK;
+    const std::size_t drawn =
+        std::min(p.kv.size(), (std::size_t{1} << 25) / page_elements * page_elements);
+    ck_tile::FillNormalDistribution<ck_tile::bf16_t>{0.f, 1.f, seed + 2}(p.kv.begin(),
+                                                                         p.kv.begin() + drawn);
+    for(std::size_t i = drawn; i < p.kv.size(); ++i)
+        p.kv.data()[i] = p.kv.data()[i - drawn];
     for(ck_tile::index_t b = 0; b < p.batch(); ++b)
     {
         if(p.kv_indptr[b] == p.kv_indptr[b + 1])
