@@ -181,6 +181,63 @@ TEST_F(MlaDecode, LargeScaleWithSplits)
     }
 }
 
+// Shares of the whole batch: sequences that many shares cut, up to three levels of combining, and
+// shares that hold many sequences, some of them empty.
+TEST_F(MlaDecode, Balanced)
+{
+    const std::vector<std::vector<int32_t>> batches{
+        {4000},
+        {40000, 1, 64, 0, 700},
+        {0, 0, 0},
+        {300, 0, 20000, 65, 0, 0, 5000, 64},
+        std::vector<int32_t>(70, 130),
+        std::vector<int32_t>(600, 33),
+    };
+    for(int tile : kTiles)
+        for(int page_size : {1, 64})
+            for(std::size_t i = 0; i < batches.size(); ++i)
+                for(int nhead : {16, 72})
+                {
+                    SCOPED_TRACE(testing::Message()
+                                 << "tile " << tile << ", page size " << page_size << ", batch "
+                                 << i << ", nhead " << nhead);
+                    expect_matches_reference(
+                        batches[i], nhead, page_size, true, kScale, {tile, kMlaBalanced});
+                }
+}
+
+TEST_F(MlaDecode, BalancedWithSeveralQueryTokens)
+{
+    for(int tile : kTiles)
+        expect_matches_reference(
+            make_mla_decode_problem(
+                {1, 8, 0, 4, 3, 2}, {9000, 64, 100, 2, 0, 1025}, 24, 64, kScale, true, 43),
+            true,
+            {tile, kMlaBalanced});
+}
+
+// Combining in place reads and replaces a slot of the workspace from several waves: many launches,
+// since a missing synchronization shows in few of them.
+TEST_F(MlaDecode, CombiningInPlaceIsStable)
+{
+    const auto p = make_mla_decode_problem({1, 1}, {4000, 4096}, 64, 64, kScale, true, 47);
+    auto o_ref   = p.make_o();
+    auto lse_ref = p.make_lse();
+    p.run_reference(o_ref, lse_ref);
+    for(int tile : kTiles)
+        for(int n : {32, kMlaBalanced})
+            for(int i = 0; i < 300; ++i)
+            {
+                SCOPED_TRACE(testing::Message()
+                             << "tile " << tile << ", splits " << n << ", launch " << i);
+                auto o   = p.make_o();
+                auto lse = p.make_lse();
+                const ck_tile::stream_config config{nullptr, false};
+                ASSERT_GE(run_mla_decode(p, {tile, n}, true, config, o, lse).time_ms, 0.f);
+                ASSERT_TRUE(check_mla_decode(o, lse, true, o_ref, lse_ref));
+            }
+}
+
 // The counters of the clusters are back at zero after a launch: the workspace is cleared once.
 TEST_F(MlaDecode, RepeatedLaunchesShareTheWorkspace)
 {
@@ -189,10 +246,14 @@ TEST_F(MlaDecode, RepeatedLaunchesShareTheWorkspace)
     auto lse     = p.make_lse();
     auto o_ref   = p.make_o();
     auto lse_ref = p.make_lse();
-    const ck_tile::stream_config config{nullptr, true, 0, 3, 5};
-    ASSERT_GE(run_mla_decode(p, {16, 32}, true, config, o, lse).time_ms, 0.f);
     p.run_reference(o_ref, lse_ref);
-    EXPECT_TRUE(check_mla_decode(o, lse, true, o_ref, lse_ref));
+    const ck_tile::stream_config config{nullptr, true, 0, 3, 5};
+    for(int n : {32, kMlaBalanced})
+    {
+        SCOPED_TRACE(n);
+        ASSERT_GE(run_mla_decode(p, {16, n}, true, config, o, lse).time_ms, 0.f);
+        EXPECT_TRUE(check_mla_decode(o, lse, true, o_ref, lse_ref));
+    }
 }
 
 // Scores far apart: the row max rises by more than fp32 can hold in O without the rescale.

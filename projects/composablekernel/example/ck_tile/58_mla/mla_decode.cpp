@@ -10,15 +10,14 @@ namespace {
 
 // GathersTokens: for page sizes that are no multiple of a wave's 16 tokens, down to 1
 template <ck_tile::index_t RowsPerTile, bool GathersTokens>
-using Kernel =
-    ck_tile::MlaDecodeKernel<ck_tile::MlaDecodePipelineTdm<ck_tile::MlaDecodePipelineProblem<
-        ck_tile::bf16_t, // Q
-        ck_tile::bf16_t, // KV
-        ck_tile::bf16_t, // P
-        ck_tile::bf16_t, // O
-        float,           // LSE
-        ck_tile::TileMlaDecodeShape<128, RowsPerTile, 64, kMlaHdimV, kMlaHdimQK>,
-        GathersTokens>>>;
+using Pipeline = ck_tile::MlaDecodePipelineTdm<ck_tile::MlaDecodePipelineProblem<
+    ck_tile::bf16_t, // Q
+    ck_tile::bf16_t, // KV
+    ck_tile::bf16_t, // P
+    ck_tile::bf16_t, // O
+    float,           // LSE
+    ck_tile::TileMlaDecodeShape<128, RowsPerTile, 64, kMlaHdimV, kMlaHdimQK>,
+    GathersTokens>>;
 
 // A workgroup takes a CU's LDS, so a wave has all VGPRs of its SIMD.
 using Attr = ck_tile::kernel_attr_for<ck_tile::gfx125_t, ck_tile::kernel_attr_max_waves_per_eu<1>>;
@@ -27,18 +26,23 @@ using Attr = ck_tile::kernel_attr_for<ck_tile::gfx125_t, ck_tile::kernel_attr_ma
 template <typename F>
 auto visit_kernel(const mla_decode_args& a, const mla_decode_plan& plan, F f)
 {
-    const auto visit = [&](auto gathers_tokens) {
+    const auto visit_pipeline = [&](auto pipeline) {
+        using P = decltype(pipeline);
+        return plan.balanced ? f(ck_tile::MlaDecodeBalancedKernel<P>{})
+                             : f(ck_tile::MlaDecodeKernel<P>{});
+    };
+    const auto visit_rows = [&](auto gathers_tokens) {
         constexpr bool kGathers = decltype(gathers_tokens)::value;
         switch(plan.rows_per_tile)
         {
-        case 16: return f(Kernel<16, kGathers>{});
-        case 32: return f(Kernel<32, kGathers>{});
-        default: return f(Kernel<64, kGathers>{});
+        case 16: return visit_pipeline(Pipeline<16, kGathers>{});
+        case 32: return visit_pipeline(Pipeline<32, kGathers>{});
+        default: return visit_pipeline(Pipeline<64, kGathers>{});
         }
     };
-    if(a.page_size % Kernel<16, false>::Pipeline::kBlockTokens == 0)
-        return visit(std::false_type{});
-    return visit(std::true_type{});
+    if(a.page_size % Pipeline<16, false>::kBlockTokens == 0)
+        return visit_rows(std::false_type{});
+    return visit_rows(std::true_type{});
 }
 
 template <typename K>
@@ -47,7 +51,7 @@ float launch(K kernel,
              ck_tile::index_t num_splits,
              const ck_tile::stream_config& config)
 {
-    static_assert(K::kMaxClusterSplits == kMlaClusterSplits);
+    static_assert(K::Combine::kMaxShares == kMlaClusterSplits);
     const typename K::Kargs kargs{static_cast<const ck_tile::bf16_t*>(a.q_ptr),
                                   static_cast<const ck_tile::bf16_t*>(a.kv_ptr),
                                   static_cast<ck_tile::bf16_t*>(a.o_ptr),
@@ -98,15 +102,15 @@ std::string mla_decode_unsupported_reason(const mla_decode_args& a)
         return "empty batch";
     if(a.nhead > 128)
         return "more than 128 heads";
-    if(a.max_seqlen_q > Kernel<16, false>::Pipeline::kMaxHidden)
-        return "more than " + std::to_string(Kernel<16, false>::Pipeline::kMaxHidden) +
+    if(a.max_seqlen_q > Pipeline<16, false>::kMaxHidden)
+        return "more than " + std::to_string(Pipeline<16, false>::kMaxHidden) +
                " query tokens per sequence";
     const auto plan = mla_decode_get_plan(a, mla_decode_get_limits());
     if(plan.rows_per_tile != 16 && plan.rows_per_tile != 32 && plan.rows_per_tile != 64)
         return "rows_per_tile is not 16, 32 or 64";
     if(a.page_size < 1)
         return "empty pages";
-    if(plan.num_splits > 1 && a.workspace_ptr == nullptr)
+    if(a.workspace_ptr == nullptr && mla_decode_get_workspace_size(a, mla_decode_get_limits()) > 0)
         return "no workspace";
     return {};
 }

@@ -19,7 +19,11 @@ auto create_args(int argc, char* argv[])
         .insert("scale_s", "0", "softmax scale, 0 for 1/sqrt(192)")
         .insert("causal", "1", "query i of n sees the first s_k - n + i + 1 tokens")
         .insert("lse", "1", "0: no LSE output, 1: store the LSE")
-        .insert("num_splits", "0", "KV splits per sequence, 0 lets the library choose")
+        .insert(
+            "num_splits",
+            "0",
+            "KV splits per sequence, 0 lets the library choose, -1 cuts the KV of the whole batch "
+            "into even shares")
         .insert("tile", "0", "rows per tile: 16, 32 or 64, 0 lets the library choose")
         .insert("warmup", "5", "number of launches before the timed ones")
         .insert("repeat", "20", "number of timed launches")
@@ -94,9 +98,10 @@ int main(int argc, char* argv[])
         const double gflop =
             tokens * problem.nhead * problem.max_seqlen_q() * (kMlaHdimQK + kMlaHdimV) * 2 * 1e-9;
         const double sec = run.time_ms * 1e-3;
-        std::cout << "splits:" << run.plan.num_splits << ", tile:" << run.plan.rows_per_tile << ", "
-                  << run.time_ms * 1e3 << " us, " << gflop / sec * 1e-3 << " TFlops, "
-                  << gb / sec * 1e-3 << " TB/s KV" << std::endl;
+        std::cout << (run.plan.balanced ? "shares:" : "splits:") << run.plan.num_splits
+                  << ", tile:" << run.plan.rows_per_tile << ", " << run.time_ms * 1e3 << " us, "
+                  << gflop / sec * 1e-3 << " TFlops, " << gb / sec * 1e-3 << " TB/s KV"
+                  << std::endl;
     }
 
     if(arg_parser.get_int("v") == 0)
