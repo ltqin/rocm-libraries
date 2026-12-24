@@ -93,12 +93,9 @@ struct MlaDecodePipelineTdmShared : MlaDecodeTdmBase<Problem_>
         const auto first_token = [&](index_t i_tile) {
             return range.begin + i_tile * kN0 + i_wave * 16;
         };
-        const auto page_of = [&](index_t i_tile) {
-            return Base::LoadPageId(range, first_token(i_tile));
-        };
-        const auto issue_tile = [&](index_t i_tile, int32_t page) {
-            Base::template IssueTokens<16>(
-                range, first_token(i_tile), page, tile_at(i_tile) + i_wave * kBlockBytes);
+        typename Base::PageWalk next(range, first_token(0));
+        const auto issue_tile = [&](index_t i_tile) {
+            Base::template IssueTokens<16>(next, tile_at(i_tile) + i_wave * kBlockBytes);
         };
         // Until the wave's part of tile i_tile is in LDS; tiles up to i_tile + 1, and the first
         // kStages, have been issued.
@@ -114,9 +111,11 @@ struct MlaDecodePipelineTdmShared : MlaDecodeTdmBase<Problem_>
         lds_flush(smem);
         static_for<0, kStages, 1>{}([&](auto i) {
             if(i < num_tiles)
-                issue_tile(i, page_of(i));
+            {
+                issue_tile(i);
+                next.Advance(kN0);
+            }
         });
-        int32_t next_page = page_of(kStages);
 
         // O and the row sum are relative to 2^row_max; the sum is that of the wave's own tokens.
         typename Base::QOperand q[kGroups];
@@ -130,14 +129,14 @@ struct MlaDecodePipelineTdmShared : MlaDecodeTdmBase<Problem_>
             row_sum[g] = 0.f;
         });
 
-        const auto max_at = [&](index_t i_tile, index_t w, index_t g) {
-            return lds + (kMaxOffset + (i_tile & 1) * kMaxBytes +
-                          (w * kM0 + g * 16 + lane_row) * static_cast<index_t>(sizeof(float)));
-        };
-        const auto p_at = [&](index_t i_tile, index_t w, index_t g) {
-            return lds + (kPOffset + (i_tile & 1) * kPBytes + w * kPWaveBytes +
-                          (g * Base::kWaveSize + lane) * 16);
-        };
+        // plus a constant for the wave and the group, see LdsBytes
+        const LdsBytes max_base = lds + (kMaxOffset + lane_row * sizeof(float));
+        const LdsBytes p_base   = lds + (kPOffset + lane * 16);
+        const auto max_of = [&](index_t i_tile) { return max_base + (i_tile & 1) * kMaxBytes; };
+        const auto p_of   = [&](index_t i_tile) { return p_base + (i_tile & 1) * kPBytes; };
+        constexpr index_t kMaxWaveBytes  = kM0 * sizeof(float);
+        constexpr index_t kMaxGroupBytes = 16 * sizeof(float);
+        constexpr index_t kPGroupBytes   = Base::kWaveSize * 16;
 
         typename Base::ReadAhead k;
         typename Base::ReadAhead v;
@@ -153,7 +152,9 @@ struct MlaDecodePipelineTdmShared : MlaDecodeTdmBase<Problem_>
             };
         };
 
-        const auto run_round = [&](index_t i_tile, auto has_qk, auto has_pv) {
+        // A steady round issues a transfer and has 16 tokens in every wave.
+        const auto run_round = [&](index_t i_tile, auto has_qk, auto has_pv, auto steady) {
+            constexpr bool kSteady   = decltype(steady)::value;
             constexpr bool kHasQK    = decltype(has_qk)::value;
             constexpr bool kHasPV    = decltype(has_pv)::value;
             constexpr index_t kAhead = Base::kReadAhead;
@@ -172,36 +173,38 @@ struct MlaDecodePipelineTdmShared : MlaDecodeTdmBase<Problem_>
                     });
                 });
 
-                const index_t valid = range.end - first_token(i_tile);
-                static_for<0, kGroups, 1>{}([&](auto g) { s[g] *= scale_log2; });
-                if(valid < 16)
-                    static_for<0, kGroups, 1>{}([&](auto g) { Base::MaskScores(s[g], valid); });
+                if constexpr(!kSteady)
+                {
+                    const index_t valid = range.end - first_token(i_tile);
+                    if(valid < 16)
+                        static_for<0, kGroups, 1>{}([&](auto g) { Base::MaskScores(s[g], valid); });
+                }
                 float m[kGroups];
                 static_for<0, kGroups, 1>{}([&](auto g) {
                     m[g] = s[g][0];
                     static_for<1, 8, 1>{}([&](auto j) { m[g] = max(m[g], s[g][index_t{j}]); });
-                    m[g] = max(m[g], Base::SwapHalves(m[g]));
+                    m[g] = max(m[g], Base::SwapHalves(m[g])) * scale_log2;
                 });
+                const LdsBytes max_here = max_of(i_tile) + i_wave * kMaxWaveBytes;
                 if(lane < 16)
                     static_for<0, kGroups, 1>{}(
-                        [&](auto g) { Base::StoreLds(max_at(i_tile, i_wave, g), m[g]); });
+                        [&](auto g) { Base::StoreLds(max_here + g * kMaxGroupBytes, m[g]); });
             }
             block_sync_lds();
 
-            // tiles 0 to kStages - 1 were issued ahead of the loop
-            if(i_tile + 2 >= kStages && i_tile + 2 < num_tiles)
+            if constexpr(kSteady)
             {
                 lds_flush(smem);
-                issue_tile(i_tile + 2, next_page);
-                next_page = page_of(i_tile + 3);
+                issue_tile(i_tile + 2);
             }
 
             HalfOperand p_old[kGroups][2];
-            const auto load_p = [&](auto t) {
+            const LdsBytes p_there = p_of(i_tile + 1);
+            const auto load_p      = [&](auto t) {
                 static_for<0, kGroups, 1>{}([&](auto g) {
                     static_for<0, 2, 1>{}([&](auto w) {
                         p_old[g][w] = Base::template LoadLds<HalfOperand>(
-                            p_at(i_tile + 1, 0, g) + (2 * t + w) * kPWaveBytes);
+                            p_there + (g * kPGroupBytes + (2 * t + w) * kPWaveBytes));
                     });
                 });
             };
@@ -213,13 +216,14 @@ struct MlaDecodePipelineTdmShared : MlaDecodeTdmBase<Problem_>
             float shrink[kGroups];
             if constexpr(kHasQK)
             {
+                const LdsBytes maxs = max_of(i_tile);
                 float m[kGroups];
                 static_for<0, kGroups, 1>{}([&](auto g) {
-                    m[g] = Base::template LoadLds<float>(max_at(i_tile, 0, g));
+                    m[g] = Base::template LoadLds<float>(maxs + g * kMaxGroupBytes);
                     static_for<1, kNumWaves, 1>{}([&](auto w) {
                         m[g] = max(m[g],
-                                   Base::template LoadLds<float>(max_at(i_tile, 0, g) +
-                                                                 w * kM0 * sizeof(float)));
+                                   Base::template LoadLds<float>(
+                                       maxs + (g * kMaxGroupBytes + w * kMaxWaveBytes)));
                     });
                     rescale |= m[g] - row_max[g] > Base::kMaxLead;
                 });
@@ -240,7 +244,7 @@ struct MlaDecodePipelineTdmShared : MlaDecodeTdmBase<Problem_>
             const auto softmax = [&](auto i) {
                 constexpr index_t g = i / 8;
                 constexpr index_t j = i % 8;
-                const float x       = exp2(s[g][j] - row_max[g]);
+                const float x       = exp2(s[g][j] * scale_log2 - row_max[g]);
                 sum[g] += x;
                 p_new[g][j] = type_convert<PDataType>(x);
             };
@@ -252,8 +256,14 @@ struct MlaDecodePipelineTdmShared : MlaDecodeTdmBase<Problem_>
                 v.template Run<2 * kSteps>(load_v, [&](auto i, const Operand& operand) {
                     constexpr index_t d = i % kSteps;
                     constexpr index_t j = i - (2 * kSteps - kAhead);
+                    // a steady round has just issued the tile behind that one
                     if constexpr(kHasQK && j == 0)
-                        wait_tile(i_tile + 1);
+                    {
+                        if constexpr(kSteady)
+                            s_wait_tensorcnt<1>();
+                        else
+                            wait_tile(i_tile + 1);
+                    }
                     if constexpr(kHasQK && j >= 0)
                         k.Read(number<j>{}, load_k);
 
@@ -277,26 +287,37 @@ struct MlaDecodePipelineTdmShared : MlaDecodeTdmBase<Problem_>
 
             if constexpr(kHasQK)
             {
+                const LdsBytes p_here = p_of(i_tile) + i_wave * kPWaveBytes;
                 static_for<0, kGroups, 1>{}([&](auto g) {
                     row_sum[g] += sum[g] + Base::SwapHalves(sum[g]);
-                    Base::StoreLds(p_at(i_tile, i_wave, g), bit_cast<HalfOperand>(p_new[g]));
+                    Base::StoreLds(p_here + g * kPGroupBytes, bit_cast<HalfOperand>(p_new[g]));
                 });
                 if(rescale)
                     static_for<0, kGroups, 1>{}([&](auto g) {
                         static_for<0, kSteps, 1>{}([&](auto d) { o[g][d] *= shrink[g]; });
                     });
             }
+            if constexpr(kSteady)
+                next.Advance(kN0);
         };
 
         if(num_tiles > 0)
         {
             wait_tile(0);
             k.Begin(k_loader(0));
-            run_round(0, bool_constant<true>{}, bool_constant<false>{});
-            for(index_t i_tile = 1; i_tile < num_tiles; ++i_tile)
-                run_round(i_tile, bool_constant<true>{}, bool_constant<true>{});
+            constexpr bool_constant<true> yes{};
+            constexpr bool_constant<false> no{};
+            run_round(0, yes, no, no);
+            // the transfers of tiles 0 to kStages - 1 were issued above
+            index_t i_tile = 1;
+            for(; i_tile < min(num_tiles, kStages - 2); ++i_tile)
+                run_round(i_tile, yes, yes, no);
+            for(; i_tile + 2 < num_tiles; ++i_tile)
+                run_round(i_tile, yes, yes, yes);
+            for(; i_tile < num_tiles; ++i_tile)
+                run_round(i_tile, yes, yes, no);
             v.Begin(v_loader(num_tiles - 1));
-            run_round(num_tiles, bool_constant<false>{}, bool_constant<true>{});
+            run_round(num_tiles, no, yes, no);
         }
 
         // the row sums of all waves

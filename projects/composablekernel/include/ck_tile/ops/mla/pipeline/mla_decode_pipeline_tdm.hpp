@@ -80,10 +80,12 @@ struct MlaDecodePipelineTdm : MlaDecodeTdmBase<Problem_>
 
         // the LDS can arrive with writes of its last owner still queued
         lds_flush(smem);
+        typename Base::PageWalk next(range, first_token(0));
         if(num_trips > 0)
-            Base::template IssueTokens<kN0>(
-                range, first_token(0), Base::LoadPageId(range, first_token(0)), buffer);
-        int32_t next_page = Base::LoadPageId(range, first_token(1));
+        {
+            Base::template IssueTokens<kN0>(next, buffer);
+            next.Advance(kNumWaves * kN0);
+        }
 
         const auto q = Base::LoadQ(q_rows, q_rows.row_begin);
         typename Base::RowState state;
@@ -99,11 +101,9 @@ struct MlaDecodePipelineTdm : MlaDecodeTdmBase<Problem_>
             if(i_trip + 1 < num_trips)
             {
                 lds_flush(smem);
-                Base::template IssueTokens<kN0>(range,
-                                                first_token(i_trip + 1),
-                                                next_page,
+                Base::template IssueTokens<kN0>(next,
                                                 buffer + ((i_trip + 1) % kStages) * kTileBytes);
-                next_page = Base::LoadPageId(range, first_token(i_trip + 2));
+                next.Advance(kNumWaves * kN0);
             }
 
             constexpr index_t kBlockBytes = 16 * Base::kRowPitch;

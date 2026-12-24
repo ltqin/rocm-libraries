@@ -149,8 +149,9 @@ struct MlaDecodeTdmBase
         return Join(LoadLdsTransposed(v_base0 + i * 32), LoadLdsTransposed(v_base1 + i * 32));
     }
 
-    // Operands are read kReadAhead WMMAs ahead of the one that takes them.
-    static constexpr index_t kReadAhead = 6;
+    // Operands are read kReadAhead steps ahead of the WMMAs that take them. A step of 64 rows is
+    // four WMMAs, which covers the latency with fewer operands in registers.
+    static constexpr index_t kReadAhead = kM0 == 64 ? 4 : 6;
 
     // The operands in flight of a run of kSteps WMMAs, read by load(i). Read issues one of the
     // first kReadAhead reads, which can be done while another run ends; Run calls use(i, operand)
@@ -190,29 +191,57 @@ struct MlaDecodeTdmBase
     // rescaling O takes a multiply per output, and P up to 2^kMaxLead does no harm in bf16.
     static constexpr float kMaxLead = 8.f;
 
-    // The page of a token; of the last one for a token past the range, which has no page.
-    CK_TILE_DEVICE static int32_t LoadPageId(const TokenRange& range, index_t token)
+    // The place in the page table of the next tokens to copy. The page id is read when the walk
+    // gets there, a transfer ahead of its use: the read has a memory latency.
+    struct PageWalk
     {
-        // scalar load: the page table is uniform and read-only
-        const index_t i_page = min(token, max(range.end - 1, 0)) / range.page_size;
-        return *reinterpret_cast<const int32_t __attribute__((address_space(4)))*>(
-            reinterpret_cast<uintptr_t>(range.page_ids + i_page));
-    }
+        const TokenRange& range;
+        index_t token;
+        index_t i_page;
+        index_t in_page; // rows of the page before the token
+        int32_t page;
 
-    // Copies kRows tokens of the range from token on to LDS, those past the range as zeros: their V
-    // must not reach PV even though their P is 0, since the cache may hold NaN there. They lie in
-    // one page.
-    //
-    // page is LoadPageId of the token, which is best read well ahead.
+        CK_TILE_DEVICE PageWalk(const TokenRange& range_, index_t token_)
+            : range(range_),
+              token(token_),
+              i_page(token_ / range_.page_size),
+              in_page(token_ % range_.page_size),
+              page(Load())
+        {
+        }
+        CK_TILE_DEVICE void Advance(index_t num_tokens)
+        {
+            token += num_tokens;
+            in_page += num_tokens;
+            while(in_page >= range.page_size)
+            {
+                in_page -= range.page_size;
+                i_page += 1;
+            }
+            page = Load();
+        }
+
+        private:
+        // scalar load: the page table is uniform and read-only. Tokens past the range have no page,
+        // and page 0 of the table stands in.
+        CK_TILE_DEVICE int32_t Load() const
+        {
+            return *reinterpret_cast<const int32_t __attribute__((address_space(4)))*>(
+                reinterpret_cast<uintptr_t>(range.page_ids + (token < range.end ? i_page : 0)));
+        }
+    };
+
+    // Copies the next kRows tokens of the walk to LDS, those past the range as zeros: their V must
+    // not reach PV even though their P is 0, since the cache may hold NaN there. They lie in one
+    // page.
     template <index_t kRows>
-    CK_TILE_DEVICE static void
-    IssueTokens(const TokenRange& range, index_t token, int32_t page, LdsBytes lds)
+    CK_TILE_DEVICE static void IssueTokens(const PageWalk& at, LdsBytes lds)
     {
-        const long_index_t row =
-            static_cast<long_index_t>(page) * range.page_size + token % range.page_size;
+        const TokenRange& range = at.range;
+        const long_index_t row  = static_cast<long_index_t>(at.page) * range.page_size + at.in_page;
 
         const uint32_t dims[2]    = {kHdimQK,
-                                     static_cast<uint32_t>(max(min(range.end - token, kRows), 0))};
+                                     static_cast<uint32_t>(max(min(range.end - at.token, kRows), 0))};
         const uint64_t strides[2] = {kHdimQK, 0};
         const uint16_t box[2]     = {kBoxCols, kRows};
         amd_tdm_load(TDMDescriptor<KVDataType, 2>(
