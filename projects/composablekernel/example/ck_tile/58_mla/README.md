@@ -1,0 +1,49 @@
+# MLA decode
+
+Multi-head latent attention with absorbed weights, as DeepSeek-V2/V3 and Kimi K2 decode with it. Q is
+projected to the 512 latent and 64 rope dims of the KV cache, which has one head for all query
+heads, and the first 512 dims of a cache row are the V:
+
+```
+O[q][h] = softmax(sm_scale * Q[q][h] . KV[:, 0:576]) * KV[:, 0:512]
+```
+
+gfx1250 only, bf16 in and out, fp32 LSE.
+
+## Build and run
+
+```bash
+mkdir build && cd build
+../script/cmake-ck-dev.sh .. gfx1250 -G Ninja
+ninja tile_example_mla_decode ck_tile_mla_tests
+./bin/tile_example_mla_decode -b=8 -h=64 -s_k=8192
+```
+
+`-?` lists the options. `-s_k` takes a list to give every sequence its own length, `-v=1` (the
+default) compares with the CPU reference. `script/dump_aiter_mla_decode.py` writes the inputs and
+outputs of an aiter call to a directory, which `-data_dir` runs and compares.
+
+## Interface
+
+`mla_decode.hpp`. `mla_decode_args` takes the tensors that aiter's `mla_decode_fwd` gets, in the same
+layout: `qo_indptr`, `kv_indptr`, `kv_indices` and `kv_last_page_lens` describe a paged KV cache.
+
+* `sm_scale` is `mscale^2 / sqrt(qk_nope_head_dim + qk_rope_head_dim)` of the model's own heads. It
+  does not follow from the 576 dims.
+* `max_seqlen_k` lets the library choose how to cut the KV. Without it a batch of several sequences is
+  taken for uneven.
+* `workspace_ptr` needs `mla_decode_get_workspace_size` bytes, set to zero once ahead of the first
+  launch. Launches that share it must not overlap.
+* `mla_decode_unsupported_reason` tells whether a call can run: up to 128 heads, and up to 64 query
+  tokens per sequence. Pages can have any size; those of a multiple of 16 tokens are faster.
+
+## How a call is cut
+
+`mla_decode_get_plan` chooses, and `-tile` and `-num_splits` override it:
+
+* **Rows per tile** (16, 32 or 64): a row is a head of a query token. A tile reads the KV once for all
+  its rows, so tall tiles suit launches that fill the device, low ones those that leave CUs idle.
+* **KV splits per sequence**: workgroups work on ranges of a sequence's KV and combine their partial
+  results in the same launch (`MlaDecodeKernel`).
+* **Balanced** (`-num_splits=-1`): for sequences of different lengths, each gets as many workgroups as
+  its length is worth. The lengths are read on the device (`MlaDecodeBalancedKernel`).
