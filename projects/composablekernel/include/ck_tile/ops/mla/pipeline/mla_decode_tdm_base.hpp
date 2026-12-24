@@ -9,8 +9,8 @@
 
 namespace ck_tile {
 
-// What the gfx1250 bf16 MLA decode pipelines share: the operand layouts, the LDS layout of a KV
-// tile and the softmax state of 16 rows of Q.
+// The operand layouts and the LDS layout of the gfx1250 bf16 MLA decode pipeline, and how the KV
+// gets to LDS and from there to the WMMAs.
 //
 // A KV row is copied to LDS once and read twice: along the row as the K operand of QK, and
 // transposed as the V operand of PV.
@@ -259,29 +259,6 @@ struct MlaDecodeTdmBase
         IssueRows<kRows>(range.kv + row * kHdimQK, range.end - at.token, lds);
     }
 
-    // 16 rows of Q from row on, as the operands of QK. Padding rows read the last row and are not
-    // stored.
-    struct QOperand
-    {
-        Operand step[kKSteps];
-    };
-    CK_TILE_DEVICE static QOperand LoadQ(const QRows& q_rows, index_t row)
-    {
-        const index_t lane    = get_lane_id();
-        const index_t i_row   = min(row + (lane & 15), q_rows.num_rows - 1);
-        const QDataType* q_at = q_rows.q + static_cast<long_index_t>(i_row) * kHdimQK;
-        QOperand q;
-        static_for<0, kKSteps, 1>{}([&](auto i) {
-            HalfOperand part[2];
-            static_for<0, 2, 1>{}([&](auto j) {
-                __builtin_memcpy(
-                    &part[j], q_at + i * 32 + j * 16 + (lane >> 4) * 8, sizeof(HalfOperand));
-            });
-            q.step[i] = Join(part[0], part[1]);
-        });
-        return q;
-    }
-
     // The scores a lane holds of 16 tokens, -inf from token valid on.
     CK_TILE_DEVICE static void MaskScores(Result& s, index_t valid)
     {
@@ -291,50 +268,6 @@ struct MlaDecodeTdmBase
                 s[index_t{j}] = -numeric<float>::infinity();
         });
     }
-
-    // The softmax state of 16 rows. O and the row sum are relative to 2^row_max.
-    struct RowState
-    {
-        Result o[kVSteps];
-        float row_max; // log2 domain
-        float row_sum;
-
-        CK_TILE_DEVICE void Init()
-        {
-            static_for<0, kVSteps, 1>{}([&](auto i) { o[i] = Result{0.f}; });
-            row_max = -numeric<float>::infinity();
-            row_sum = 0.f;
-        }
-
-        // Takes in the log2-domain scores of a tile; p are the PV operands of its token blocks.
-        template <index_t kBlocks>
-        CK_TILE_DEVICE void Update(const Result (&s)[kBlocks], Operand (&p)[kBlocks / 2])
-        {
-            constexpr index_t kPerLane = kBlocks * 8;
-            const auto at              = [&](index_t j) { return s[j / 8][j % 8]; };
-
-            float tile_max = at(0);
-            static_for<1, kPerLane, 1>{}([&](auto j) { tile_max = max(tile_max, at(j)); });
-            tile_max = max(tile_max, SwapHalves(tile_max));
-
-            const float gap = tile_max - row_max;
-            if(gap > kMaxLead)
-            {
-                const float shrink = exp2(-gap);
-                row_max            = tile_max;
-                row_sum *= shrink;
-                static_for<0, kVSteps, 1>{}([&](auto i) { o[i] *= shrink; });
-            }
-
-            float tile_sum = 0.f;
-            static_for<0, kPerLane, 1>{}([&](auto j) {
-                const float x = exp2(at(j) - row_max);
-                tile_sum += x;
-                p[j / 16][index_t{j % 16}] = type_convert<PDataType>(x);
-            });
-            row_sum += tile_sum + SwapHalves(tile_sum);
-        }
-    };
 #endif
 };
 

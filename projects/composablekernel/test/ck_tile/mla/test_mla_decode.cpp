@@ -77,7 +77,7 @@ TEST_F(MlaDecode, UnevenBatchWithEmptySequence)
 
 TEST_F(MlaDecode, PageSizes)
 {
-    for(int page_size : {32, 64, 128, 256})
+    for(int page_size : {64, 128, 256})
     {
         SCOPED_TRACE(page_size);
         expect_matches_reference({500, 97}, 16, page_size);

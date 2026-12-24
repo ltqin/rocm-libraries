@@ -5,7 +5,6 @@
 #include "ck_tile/ops/mla/kernel/mla_decode_kernel.hpp"
 #include "ck_tile/ops/mla/pipeline/mla_decode_pipeline_problem.hpp"
 #include "ck_tile/ops/mla/pipeline/mla_decode_pipeline_tdm.hpp"
-#include "ck_tile/ops/mla/pipeline/mla_decode_pipeline_tdm_shared.hpp"
 #include "ck_tile/ops/mla/pipeline/mla_decode_tdm_base.hpp"
 #include "ck_tile/ops/common/generic_2d_block_shape.hpp"
 #include "ck_tile/ops/common/load_and_convert_tile.hpp"

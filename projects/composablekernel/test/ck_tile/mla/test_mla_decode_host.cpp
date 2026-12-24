@@ -152,23 +152,24 @@ TEST(MlaDecodePlan, SplitsFillTheDevice)
     // few rows: 64 heads are 4 small tiles
     expect_plan(make_args(1, 64, 1, 32768), 16, 64);
     expect_plan(make_args(1, 16, 1, 1 << 20), 16, 256);
-    // many rows: a tile takes 64 heads
+    // as many rows a tile as leave a cluster of splits to each
+    expect_plan(make_args(16, 16, 1, 8192), 16, 16);
+    expect_plan(make_args(8, 64, 1, 8192), 32, 16);
+    expect_plan(make_args(8, 128, 1, 8192), 64, 16);
     expect_plan(make_args(64, 64, 1, 8192), 64, 4);
     expect_plan(make_args(256, 128, 1, 8192), 64, 1);
+    // never more than there are
+    expect_plan(make_args(128, 16, 1, 8192), 16, 2);
+    expect_plan(make_args(128, 32, 1, 8192), 32, 2);
 }
 
 TEST(MlaDecodePlan, ShortSequencesAreCutLess)
 {
     EXPECT_EQ(mla_decode_get_plan(make_args(1, 16, 1, 1), kFullDevice).num_splits, 1);
     EXPECT_EQ(mla_decode_get_plan(make_args(1, 16, 1, 640), kFullDevice).num_splits, 10);
-}
-
-// Pages of 32 tokens rule the tiles of 64 out.
-TEST(MlaDecodePlan, SmallPagesTakeTheSmallTile)
-{
-    auto a      = make_args(64, 64, 1, 8192);
-    a.page_size = 32;
-    EXPECT_EQ(mla_decode_get_plan(a, kFullDevice).rows_per_tile, 16);
+    // a second level of clusters has to pay for itself
+    EXPECT_EQ(mla_decode_get_plan(make_args(1, 16, 1, 2048), kFullDevice).num_splits, 16);
+    EXPECT_EQ(mla_decode_get_plan(make_args(1, 16, 1, 4096), kFullDevice).num_splits, 64);
 }
 
 // Past one cluster only whole clusters can be combined.

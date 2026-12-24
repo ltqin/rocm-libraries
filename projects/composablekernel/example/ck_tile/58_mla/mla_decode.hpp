@@ -92,9 +92,9 @@ inline ck_tile::index_t mla_decode_legal_num_splits(ck_tile::index_t n,
     return std::min(n / kMlaClusterSplits, kMlaMaxClusters) * kMlaClusterSplits;
 }
 
-// Small tiles spread few rows over many CUs but read the KV once per 16 rows: they are for launches
-// that leave CUs idle otherwise. The splits then fill the device with one workgroup per CU, as far
-// as the sequences are long enough to cut.
+// One workgroup per CU, as far as the sequences are long enough to cut. A tile of many rows reads
+// the KV less often, one of few rows leaves more CUs to the splits: the tile is the smallest whose
+// splits fill a cluster, for the cost of combining a cluster hardly depends on how many it has.
 inline mla_decode_plan mla_decode_get_plan(const mla_decode_args& a,
                                            const mla_decode_limits& limits)
 {
@@ -107,9 +107,9 @@ inline mla_decode_plan mla_decode_get_plan(const mla_decode_args& a,
     if(plan.rows_per_tile <= 0)
     {
         plan.rows_per_tile = 16;
-        // tiles of 64 tokens need such pages
-        if(a.page_size % 64 == 0 && rows > 16 && tiles_of(16) * 8 > limits.num_cu)
-            plan.rows_per_tile = rows > 32 ? 64 : 32;
+        while(plan.rows_per_tile < 64 && plan.rows_per_tile < rows &&
+              tiles_of(plan.rows_per_tile) * kMlaClusterSplits > limits.num_cu)
+            plan.rows_per_tile *= 2;
     }
     if(plan.num_splits <= 0)
     {
@@ -118,6 +118,9 @@ inline mla_decode_plan mla_decode_get_plan(const mla_decode_args& a,
                                                         a.page_size / std::max(a.batch, 1);
         plan.num_splits      = static_cast<ck_tile::index_t>(std::min<int64_t>(
             tokens / kMlaMinTokensPerSplit, limits.num_cu / tiles_of(plan.rows_per_tile)));
+        // combining several clusters takes longer than the second token tile of a split
+        if(tokens <= 2 * kMlaMinTokensPerSplit * kMlaClusterSplits)
+            plan.num_splits = std::min(plan.num_splits, kMlaClusterSplits);
     }
     plan.num_splits = mla_decode_legal_num_splits(plan.num_splits, limits.max_cluster_size);
     return plan;

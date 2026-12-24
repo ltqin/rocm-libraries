@@ -17,9 +17,9 @@ using Problem = ck_tile::MlaDecodePipelineProblem<
     float,           // LSE
     ck_tile::TileMlaDecodeShape<128, RowsPerTile, TokensPerTile, kMlaHdimV, kMlaHdimQK>>;
 
-using Kernel16 = ck_tile::MlaDecodeKernel<ck_tile::MlaDecodePipelineTdm<Problem<16, 32>>>;
-using Kernel32 = ck_tile::MlaDecodeKernel<ck_tile::MlaDecodePipelineTdmShared<Problem<32, 64>>>;
-using Kernel64 = ck_tile::MlaDecodeKernel<ck_tile::MlaDecodePipelineTdmShared<Problem<64, 64>>>;
+using Kernel16 = ck_tile::MlaDecodeKernel<ck_tile::MlaDecodePipelineTdm<Problem<16, 64>>>;
+using Kernel32 = ck_tile::MlaDecodeKernel<ck_tile::MlaDecodePipelineTdm<Problem<32, 64>>>;
+using Kernel64 = ck_tile::MlaDecodeKernel<ck_tile::MlaDecodePipelineTdm<Problem<64, 64>>>;
 
 // A workgroup takes a CU's LDS, so a wave has all VGPRs of its SIMD.
 using Attr = ck_tile::kernel_attr_for<ck_tile::gfx125_t, ck_tile::kernel_attr_max_waves_per_eu<1>>;

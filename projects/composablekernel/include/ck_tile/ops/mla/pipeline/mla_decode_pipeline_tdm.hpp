@@ -8,55 +8,71 @@
 
 namespace ck_tile {
 
-// MLA decode of 16 rows of Q against a range of one sequence's KV, for launches that leave CUs
-// idle: more head groups and splits run at once, at the price of reading the KV once per 16 rows.
+// MLA decode of 16, 32 or 64 rows of Q against a range of one sequence's KV, which is read once for
+// all rows of the tile. Few rows a tile suit launches that leave CUs idle otherwise, many rows
+// those that fill the device.
 //
-// Every wave runs whole 32-token tiles on its own, tile kNumWaves * i + wave of the range in its
-// trip i, with its own LDS buffers and softmax state, so the loop has no barrier. The waves
-// combine their results through LDS at the end.
+// The LDS bandwidth is what limits the loop, so an operand read from LDS serves all rows: of a
+// 64-token tile, wave w takes tokens 16 * w .. + 15 in QK and dims w * kHdimV / 4 .. in PV, both
+// for every row. P goes from one split to the other through LDS.
+//
+// PV runs one tile behind QK, which leaves one barrier a tile. In round i a wave
+//   1. runs QK on its tokens of tile i and stores their row max,
+//   2. meets the others: the row max of tile i, P of tile i - 1 and the V of tile i - 1 are there,
+//      and the buffer of tile i - 2 is free for the next transfer,
+//   3. moves its state to the row max of tile i and runs PV of tile i - 1. P of tile i is computed
+//      between the WMMAs, which leave the vector ALU idle, and stored at the end.
+// The reads of a run start in the last WMMAs of the run before it.
 template <typename Problem_>
 struct MlaDecodePipelineTdm : MlaDecodeTdmBase<Problem_>
 {
     using Base = MlaDecodeTdmBase<Problem_>;
-    using Base::kHdimV;
     using Base::kM0;
     using Base::kN0;
     using Base::kNumWaves;
     using Base::kVSteps;
+    using typename Base::PDataType;
     using typename Base::QRows;
     using typename Base::TokenRange;
 
-    static_assert(kM0 == 16 && kN0 == 32 && kNumWaves == 4);
+    static_assert((kM0 == 16 || kM0 == 32 || kM0 == 64) && kN0 == 16 * kNumWaves && kNumWaves == 4);
 
-    static constexpr index_t kStages    = 2;
-    static constexpr index_t kTileBytes = kN0 * Base::kRowPitch;
-    static constexpr index_t kWaveBytes = kStages * kTileBytes;
+    static constexpr index_t kGroups     = kM0 / 16; // of 16 rows
+    static constexpr index_t kStages     = 4;
+    static constexpr index_t kBlockBytes = 16 * Base::kRowPitch;
+    static constexpr index_t kTileBytes  = kNumWaves * kBlockBytes;
 
-    // What a wave leaves in its buffers for the combine: O, the row max and the row sum.
-    static constexpr index_t kRowStatOffs = kM0 * kHdimV * sizeof(float);
-    static_assert(kRowStatOffs + 2 * kM0 * sizeof(float) <= kWaveBytes);
+    // Behind the KV tiles, for even and odd rounds: P, 16 bytes per [wave][group][lane], and the
+    // row max of the waves' tokens, a float per [wave][row].
+    static constexpr index_t kPWaveBytes = kGroups * Base::kWaveSize * 16;
+    static constexpr index_t kPBytes     = kNumWaves * kPWaveBytes;
+    static constexpr index_t kMaxBytes   = kNumWaves * kM0 * sizeof(float);
+    static constexpr index_t kPOffset    = kStages * kTileBytes;
+    static constexpr index_t kMaxOffset  = kPOffset + 2 * kPBytes;
+    static constexpr index_t kSmemBytes  = kMaxOffset + 2 * kMaxBytes;
 
-    CK_TILE_HOST_DEVICE static constexpr index_t GetSmemSize() { return kNumWaves * kWaveBytes; }
+    CK_TILE_HOST_DEVICE static constexpr index_t GetSmemSize() { return kSmemBytes; }
 
 #if defined(__gfx125__)
+    using typename Base::HalfOperand;
     using typename Base::LdsBytes;
     using typename Base::Operand;
     using typename Base::Result;
 
-    // A lane's part of the block's result: rows FirstRow() + (lane & 15) of its groups and, of
+    // A lane's part of the block's result: rows FirstRow(g) + (lane & 15) of its groups g and, of
     // each, dims 16 * i + 8 * (lane >> 4) .. + 7 for i from FirstStep() on.
     struct BlockResult
     {
-        static constexpr index_t kGroups = 1;
+        static constexpr index_t kGroups = MlaDecodePipelineTdm::kGroups;
         static constexpr index_t kSteps  = kVSteps / kNumWaves;
         struct
         {
             Result o[kSteps]; // not divided by the row sum
-            float row_max;
+            float row_max;    // log2 domain
             float row_sum;
         } group[kGroups];
 
-        CK_TILE_DEVICE static index_t FirstRow(index_t) { return 0; }
+        CK_TILE_DEVICE static index_t FirstRow(index_t i_group) { return i_group * 16; }
         CK_TILE_DEVICE static index_t FirstStep() { return get_warp_id() * kSteps; }
         // one wave stores the LSE of a row
         CK_TILE_DEVICE static bool StoresLse() { return get_warp_id() == 0; }
@@ -68,126 +84,284 @@ struct MlaDecodePipelineTdm : MlaDecodeTdmBase<Problem_>
                                           float scale_log2,
                                           void* smem) const
     {
-        const LdsBytes lds    = Base::ToLds(smem);
-        const index_t i_wave  = get_warp_id();
-        const LdsBytes buffer = lds + i_wave * kWaveBytes;
+        constexpr index_t kSteps  = BlockResult::kSteps;
+        constexpr index_t kKSteps = Base::kKSteps;
+        const LdsBytes lds        = Base::ToLds(smem);
+        const index_t i_wave      = get_warp_id();
+        const index_t lane        = get_lane_id();
+        const index_t lane_row    = lane & 15;
+        const index_t num_tiles   = integer_divide_ceil(range.end - range.begin, kN0);
 
-        const index_t num_tiles = integer_divide_ceil(range.end - range.begin, kN0);
-        const index_t num_trips = max((num_tiles - i_wave + kNumWaves - 1) / kNumWaves, 0);
-        const auto first_token  = [&](index_t i_trip) {
-            return range.begin + (i_trip * kNumWaves + i_wave) * kN0;
+        const auto tile_at = [&](index_t i_tile) { return lds + i_tile % kStages * kTileBytes; };
+        const auto first_token = [&](index_t i_tile) {
+            return range.begin + i_tile * kN0 + i_wave * 16;
         };
+        typename Base::PageWalk next(range, first_token(0));
+        const auto issue_tile = [&](index_t i_tile) {
+            Base::template IssueTokens<16>(next, tile_at(i_tile) + i_wave * kBlockBytes);
+        };
+        const auto wait_transfers = [](index_t in_flight) {
+            static_for<0, kStages, 1>{}([&](auto i) {
+                if(in_flight == i)
+                    s_wait_tensorcnt<i>();
+            });
+        };
+        // Until the wave's part of tile i_tile is in LDS; tiles up to i_tile + 1, and the first
+        // kStages - 1, have been issued.
+        const auto wait_tile = [&](index_t i_tile) {
+            wait_transfers(min(num_tiles - 1, max(i_tile + 1, kStages - 2)) - i_tile);
+        };
+
+        // Q comes through the buffer of tile kStages - 1, which is issued in round 1: one copy that
+        // all waves read, instead of a scattered global load by each.
+        const LdsBytes q_lds = tile_at(kStages - 1);
 
         // the LDS can arrive with writes of its last owner still queued
         lds_flush(smem);
-        typename Base::PageWalk next(range, first_token(0));
-        if(num_trips > 0)
+        if(i_wave < kGroups)
         {
-            Base::template IssueTokens<kN0>(next, buffer);
-            next.Advance(kNumWaves * kN0);
+            const index_t row = q_rows.row_begin + i_wave * 16;
+            Base::template IssueRows<16>(q_rows.q + static_cast<long_index_t>(row) * Base::kHdimQK,
+                                         q_rows.num_rows - row,
+                                         q_lds + i_wave * kBlockBytes);
         }
-
-        const auto q = Base::LoadQ(q_rows, q_rows.row_begin);
-        typename Base::RowState state;
-        state.Init();
-
-        for(index_t i_trip = 0; i_trip < num_trips; ++i_trip)
-        {
-            const LdsBytes tile = buffer + (i_trip % kStages) * kTileBytes;
-
-            // This trip's tile has to land before the buffer of the last trip is written again, and
-            // that buffer's own transfer has to have left the write queue.
-            s_wait_tensorcnt<0>();
-            if(i_trip + 1 < num_trips)
+        static_for<0, kStages - 1, 1>{}([&](auto i) {
+            if(i < num_tiles)
             {
-                lds_flush(smem);
-                Base::template IssueTokens<kN0>(next,
-                                                buffer + ((i_trip + 1) % kStages) * kTileBytes);
-                next.Advance(kNumWaves * kN0);
+                issue_tile(i);
+                next.Advance(kN0);
+            }
+        });
+        wait_transfers(min(num_tiles, kStages - 1));
+        block_sync_lds();
+
+        // O and the row sum are relative to 2^row_max; the sum is that of the wave's own tokens.
+        Operand q[kGroups][kKSteps];
+        Result o[kGroups][kSteps];
+        float row_max[kGroups];
+        float row_sum[kGroups];
+        static_for<0, kGroups, 1>{}([&](auto g) {
+            const LdsBytes q_base = Base::KBase(q_lds + g * kBlockBytes);
+            static_for<0, kKSteps, 1>{}([&](auto i) { q[g][i] = Base::LoadK(q_base, i); });
+            static_for<0, kSteps, 1>{}([&](auto d) { o[g][d] = Result{0.f}; });
+            row_max[g] = -numeric<float>::infinity();
+            row_sum[g] = 0.f;
+        });
+
+        // plus a constant for the wave and the group, see LdsBytes
+        const LdsBytes max_base = lds + (kMaxOffset + lane_row * sizeof(float));
+        const LdsBytes p_base   = lds + (kPOffset + lane * 16);
+        const auto max_of = [&](index_t i_tile) { return max_base + (i_tile & 1) * kMaxBytes; };
+        const auto p_of   = [&](index_t i_tile) { return p_base + (i_tile & 1) * kPBytes; };
+        constexpr index_t kMaxWaveBytes  = kM0 * sizeof(float);
+        constexpr index_t kMaxGroupBytes = 16 * sizeof(float);
+        constexpr index_t kPGroupBytes   = Base::kWaveSize * 16;
+
+        typename Base::ReadAhead k;
+        typename Base::ReadAhead v;
+        const auto k_loader = [&](index_t i_tile) {
+            const LdsBytes base = Base::KBase(tile_at(i_tile) + i_wave * kBlockBytes);
+            return [base](auto i) { return Base::LoadK(base, i); };
+        };
+        const auto v_loader = [&](index_t i_tile) {
+            const LdsBytes base = Base::VBase(tile_at(i_tile)) + i_wave * kSteps * 32;
+            return [base](auto i) {
+                const LdsBytes blocks = base + i / kSteps * 2 * kBlockBytes;
+                return Base::LoadV(blocks, blocks + kBlockBytes, i % kSteps);
+            };
+        };
+
+        // A steady round issues a transfer and has 16 tokens in every wave.
+        const auto run_round = [&](index_t i_tile, auto has_qk, auto has_pv, auto steady) {
+            constexpr bool kSteady   = decltype(steady)::value;
+            constexpr bool kHasQK    = decltype(has_qk)::value;
+            constexpr bool kHasPV    = decltype(has_pv)::value;
+            constexpr index_t kAhead = Base::kReadAhead;
+            const auto load_v        = v_loader(i_tile + kStages - 1);
+
+            Result s[kGroups];
+            if constexpr(kHasQK)
+            {
+                static_for<0, kGroups, 1>{}([&](auto g) { s[g] = Result{0.f}; });
+                k.template Run<kKSteps>(k_loader(i_tile), [&](auto i, const Operand& operand) {
+                    constexpr index_t j = i - (kKSteps - kAhead);
+                    if constexpr(kHasPV && j >= 0)
+                        v.Read(number<j>{}, load_v);
+                    static_for<0, kGroups, 1>{}(
+                        [&](auto g) { s[g] = Base::Wmma::wmma_intrinsic(operand, q[g][i], s[g]); });
+                });
+
+                if constexpr(!kSteady)
+                {
+                    const index_t valid = range.end - first_token(i_tile);
+                    if(valid < 16)
+                        static_for<0, kGroups, 1>{}([&](auto g) { Base::MaskScores(s[g], valid); });
+                }
+                float m[kGroups];
+                static_for<0, kGroups, 1>{}([&](auto g) {
+                    m[g] = s[g][0];
+                    static_for<1, 8, 1>{}([&](auto j) { m[g] = max(m[g], s[g][index_t{j}]); });
+                    m[g] = max(m[g], Base::SwapHalves(m[g])) * scale_log2;
+                });
+                const LdsBytes max_here = max_of(i_tile) + i_wave * kMaxWaveBytes;
+                if(lane < 16)
+                    static_for<0, kGroups, 1>{}(
+                        [&](auto g) { Base::StoreLds(max_here + g * kMaxGroupBytes, m[g]); });
+            }
+            block_sync_lds();
+
+            HalfOperand p_old[kGroups][2];
+            const LdsBytes p_there = p_of(i_tile + 1);
+            const auto load_p      = [&](auto t) {
+                static_for<0, kGroups, 1>{}([&](auto g) {
+                    static_for<0, 2, 1>{}([&](auto w) {
+                        p_old[g][w] = Base::template LoadLds<HalfOperand>(
+                            p_there + (g * kPGroupBytes + (2 * t + w) * kPWaveBytes));
+                    });
+                });
+            };
+            if constexpr(kHasPV)
+                load_p(number<0>{});
+
+            float maxs[kGroups][kNumWaves];
+            if constexpr(kHasQK)
+            {
+                const LdsBytes max_there = max_of(i_tile);
+                static_for<0, kGroups, 1>{}([&](auto g) {
+                    static_for<0, kNumWaves, 1>{}([&](auto w) {
+                        maxs[g][w] = Base::template LoadLds<float>(
+                            max_there + (g * kMaxGroupBytes + w * kMaxWaveBytes));
+                    });
+                });
             }
 
-            constexpr index_t kBlockBytes = 16 * Base::kRowPitch;
-            const LdsBytes k_base         = Base::KBase(tile);
-            const LdsBytes v_base         = Base::VBase(tile);
+            // the flush waits for the reads above, whose results are the next thing needed
+            if constexpr(kSteady)
+            {
+                lds_flush(smem);
+                issue_tile(i_tile + 2);
+            }
 
-            constexpr index_t kKSteps = Base::kKSteps;
-            const auto load_k         = [&](auto i) {
-                return Base::LoadK(k_base + i / kKSteps * kBlockBytes, i % kKSteps);
+            // P of tile i - 1 is relative to the row max before this, so O moves after PV
+            bool rescale = false;
+            float shrink[kGroups];
+            if constexpr(kHasQK)
+            {
+                float m[kGroups];
+                static_for<0, kGroups, 1>{}([&](auto g) {
+                    m[g] = maxs[g][0];
+                    static_for<1, kNumWaves, 1>{}([&](auto w) { m[g] = max(m[g], maxs[g][w]); });
+                    rescale |= m[g] - row_max[g] > Base::kMaxLead;
+                });
+                if(rescale)
+                    static_for<0, kGroups, 1>{}([&](auto g) {
+                        const float gap  = m[g] - row_max[g];
+                        const bool moves = gap > Base::kMaxLead;
+                        shrink[g]        = moves ? exp2(-gap) : 1.f;
+                        row_max[g]       = moves ? m[g] : row_max[g];
+                        row_sum[g] *= shrink[g];
+                    });
+            }
+
+            // the softmax of tile i, a score of every row at a time
+            ext_vector_t<PDataType, 8> p_new[kGroups];
+            float sum[kGroups];
+            static_for<0, kGroups, 1>{}([&](auto g) { sum[g] = 0.f; });
+            const auto softmax = [&](auto i) {
+                constexpr index_t g = i / 8;
+                constexpr index_t j = i % 8;
+                const float x       = exp2(s[g][j] * scale_log2 - row_max[g]);
+                sum[g] += x;
+                p_new[g][j] = type_convert<PDataType>(x);
             };
-            const auto load_v = [&](auto i) {
-                return Base::LoadV(v_base, v_base + kBlockBytes, i);
-            };
-            typename Base::ReadAhead k;
-            typename Base::ReadAhead v;
+            constexpr index_t kScores = kGroups * 8;
 
-            Result s[2] = {Result{0.f}, Result{0.f}};
-            k.Begin(load_k);
-            k.template Run<2 * kKSteps>(load_k, [&](auto i, const Operand& operand) {
-                constexpr index_t t = i / kKSteps;
-                constexpr index_t j = i - (2 * kKSteps - Base::kReadAhead);
-                if constexpr(j >= 0)
-                    v.Read(number<j>{}, load_v);
-                s[t] = Base::Wmma::wmma_intrinsic(operand, q.step[i % kKSteps], s[t]);
-            });
+            if constexpr(kHasPV)
+            {
+                const auto load_k = k_loader(i_tile + 1);
+                v.template Run<2 * kSteps>(load_v, [&](auto i, const Operand& operand) {
+                    constexpr index_t d = i % kSteps;
+                    constexpr index_t j = i - (2 * kSteps - kAhead);
+                    // a steady round has just issued the tile behind that one
+                    if constexpr(kHasQK && j == 0)
+                    {
+                        if constexpr(kSteady)
+                            s_wait_tensorcnt<1>();
+                        else
+                            wait_tile(i_tile + 1);
+                    }
+                    if constexpr(kHasQK && j >= 0)
+                        k.Read(number<j>{}, load_k);
 
-            const index_t valid = range.end - first_token(i_trip);
-            static_for<0, 2, 1>{}([&](auto t) { s[t] *= scale_log2; });
-            if(valid < kN0)
-                static_for<0, 2, 1>{}([&](auto t) { Base::MaskScores(s[t], valid - t * 16); });
+                    static_for<0, kGroups, 1>{}([&](auto g) {
+                        const Operand p     = Base::Join(p_old[g][0], p_old[g][1]);
+                        o[g][d]             = Base::Wmma::wmma_intrinsic(operand, p, o[g][d]);
+                        constexpr index_t c = i * kGroups + g;
+                        if constexpr(kHasQK && c < kScores)
+                            softmax(number<c>{});
+                    });
+                    if constexpr(i == kSteps - 1)
+                        load_p(number<1>{});
+                });
+            }
+            else
+            {
+                static_for<0, kScores, 1>{}(softmax);
+                wait_tile(i_tile + 1);
+                k.Begin(k_loader(i_tile + 1));
+            }
 
-            Operand p[1];
-            state.Update(s, p);
-            v.template Run<Base::kVSteps>(load_v, [&](auto i, const Operand& operand) {
-                state.o[i] = Base::Wmma::wmma_intrinsic(operand, p[0], state.o[i]);
-            });
-        }
-        return CombineWaves(state, lds);
-    }
+            if constexpr(kHasQK)
+            {
+                const LdsBytes p_here = p_of(i_tile) + i_wave * kPWaveBytes;
+                static_for<0, kGroups, 1>{}([&](auto g) {
+                    row_sum[g] += sum[g] + Base::SwapHalves(sum[g]);
+                    Base::StoreLds(p_here + g * kPGroupBytes, bit_cast<HalfOperand>(p_new[g]));
+                });
+                if(rescale)
+                    static_for<0, kGroups, 1>{}([&](auto g) {
+                        static_for<0, kSteps, 1>{}([&](auto d) { o[g][d] *= shrink[g]; });
+                    });
+            }
+            if constexpr(kSteady)
+                next.Advance(kN0);
+        };
 
-    private:
-    // Every wave leaves its O and row statistics in its buffers, and sums a quarter of the output
-    // dims over the waves.
-    CK_TILE_DEVICE static BlockResult CombineWaves(const typename Base::RowState& state,
-                                                   LdsBytes lds)
-    {
-        const index_t lane_row  = get_lane_id() & 15;
-        const index_t lane_half = get_lane_id() >> 4;
-        const LdsBytes buffer   = lds + get_warp_id() * kWaveBytes;
-        const uint32_t o_lane   = (lane_row * kHdimV + lane_half * 8) * sizeof(float);
-        static_for<0, kVSteps, 1>{}(
-            [&](auto i) { Base::StoreLds(buffer + o_lane + i * 16 * sizeof(float), state.o[i]); });
-        if(lane_half == 0)
+        if(num_tiles > 0)
         {
-            const LdsBytes stat = buffer + kRowStatOffs + lane_row * sizeof(float);
-            Base::StoreLds(stat, state.row_max);
-            Base::StoreLds(stat + kM0 * sizeof(float), state.row_sum);
+            wait_tile(0);
+            k.Begin(k_loader(0));
+            constexpr bool_constant<true> yes{};
+            constexpr bool_constant<false> no{};
+            run_round(0, yes, no, no);
+            index_t i_tile = 1;
+            for(; i_tile + 2 < num_tiles; ++i_tile)
+                run_round(i_tile, yes, yes, yes);
+            for(; i_tile < num_tiles; ++i_tile)
+                run_round(i_tile, yes, yes, no);
+            v.Begin(v_loader(num_tiles - 1));
+            run_round(num_tiles, no, yes, no);
         }
+
+        // the row sums of all waves
+        const LdsBytes sums = lds + kMaxOffset;
+        block_sync_lds();
+        if(lane < 16)
+            static_for<0, kGroups, 1>{}([&](auto g) {
+                Base::StoreLds(sums + ((i_wave * kM0 + g * 16 + lane_row) *
+                                       static_cast<index_t>(sizeof(float))),
+                               row_sum[g]);
+            });
         block_sync_lds();
 
         BlockResult r;
-        auto& out = r.group[0];
-        float maxs[kNumWaves];
-        float sums[kNumWaves];
-        out.row_max = -numeric<float>::infinity();
-        static_for<0, kNumWaves, 1>{}([&](auto w) {
-            const LdsBytes stat = lds + w * kWaveBytes + kRowStatOffs + lane_row * sizeof(float);
-            maxs[w]             = Base::template LoadLds<float>(stat);
-            sums[w]             = Base::template LoadLds<float>(stat + kM0 * sizeof(float));
-            out.row_max         = max(out.row_max, maxs[w]);
-        });
-
-        out.row_sum = 0.f;
-        static_for<0, BlockResult::kSteps, 1>{}([&](auto i) { out.o[i] = Result{0.f}; });
-        const uint32_t dims_offs = BlockResult::FirstStep() * 16 * sizeof(float);
-        static_for<0, kNumWaves, 1>{}([&](auto w) {
-            // a wave without tokens weighs nothing
-            const float weight =
-                maxs[w] == -numeric<float>::infinity() ? 0.f : exp2(maxs[w] - out.row_max);
-            out.row_sum += weight * sums[w];
-            static_for<0, BlockResult::kSteps, 1>{}([&](auto i) {
-                out.o[i] +=
-                    weight * Base::template LoadLds<Result>(lds + w * kWaveBytes + o_lane +
-                                                            dims_offs + i * 16 * sizeof(float));
+        static_for<0, kGroups, 1>{}([&](auto g) {
+            static_for<0, kSteps, 1>{}([&](auto d) { r.group[g].o[d] = o[g][d]; });
+            r.group[g].row_max = row_max[g];
+            r.group[g].row_sum = 0.f;
+            static_for<0, kNumWaves, 1>{}([&](auto w) {
+                r.group[g].row_sum += Base::template LoadLds<float>(
+                    sums + ((w * kM0 + g * 16 + lane_row) * static_cast<index_t>(sizeof(float))));
             });
         });
         return r;
