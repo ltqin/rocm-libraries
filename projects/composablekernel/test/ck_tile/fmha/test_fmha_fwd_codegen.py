@@ -5316,6 +5316,32 @@ class TestQrTdmSchedTileDispatchAndSpanBounds(unittest.TestCase):
         self.assertEqual(
             selected(**shapes[2], nhead_k=8, max_seqlen_q=256)[2], (256, 128)
         )
+        # D128 group calls with many short sequences: qr_tdm_pingpong when the last M128 tile
+        # is at most half full and the average K is below 1.5 Q. Without a sink, qr_tdm_sched.
+        for q, k, batch, tag in (
+            (129, 129, 64, "qr_tdm_pingpong"),
+            (192, 287, 64, "qr_tdm_pingpong"),
+            (320, 320, 64, "qr_tdm_pingpong"),
+            (192, 288, 64, "qr_tdm_sched"),
+            (128, 128, 64, "qr_tdm_sched"),
+            (193, 193, 64, "qr_tdm_sched"),
+            (256, 256, 64, "qr_tdm_sched"),
+            (385, 385, 64, "qr_tdm_sched"),
+            (129, 129, 63, "qr_tdm_sched"),
+        ):
+            args = dict(
+                hdim_q=128,
+                group=1,
+                batch=batch,
+                nhead_q=8,
+                nhead_k=8,
+                seqlen_q=batch * q,
+                max_seqlen_q=q,
+                seqlen_k=batch * k,
+            )
+            with self.subTest(q=q, k=k, batch=batch):
+                self.assertEqual(selected(**args, **logit)[:2], (tag, "t"))
+                self.assertEqual(selected(**args)[:2], ("qr_tdm_sched", "f"))
 
     @unittest.skipUnless(_HOST_CXX, "a C++17 host compiler is required")
     def test_d128_m256_n128_dispatch_boundaries_and_seqtune(self):

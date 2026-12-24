@@ -2111,6 +2111,15 @@ GFX125_QR_TDM_PINGPONG_RANGE = (
     " && a.batch * a.nhead_q >= 2 * static_cast<ck_tile::index_t>(num_cus)"
 )
 
+# Group-mode sink-logit calls that pingpong serves faster than qr_tdm_sched: the last M128
+# tile holds at most 64 query rows, so M64 tiles save half of it, and the average K
+# (seqlen_k is the total over the sequences) is too short for qr_tdm_sched to make up for it.
+GFX125_QR_TDM_PINGPONG_GROUP_SINK_RANGE = (
+    f"{GFX125_QR_TDM_PINGPONG_RANGE}"
+    " && a.max_seqlen_q > 128 && a.max_seqlen_q <= 320 && (a.max_seqlen_q - 1) % 128 < 64"
+    " && 2LL * a.seqlen_k < 3LL * a.max_seqlen_q * a.batch"
+)
+
 # Paired gfx1250 FP16/BF16 measurements cover both layouts, supported padded strides,
 # rectangular/partial Q and heterogeneous lengths. Keep measured N64 crossovers:
 # K tails, short high-supply BHSD, small Q-only masked BHSD, and narrow/local windows.
@@ -3079,6 +3088,10 @@ class KernelComponentFactoryGfx125(CompatibilityRuleFactory):
                         if sink == "t"
                         else "a.sink_ptr == nullptr"
                     )
+                    if hdim == 128 and sink == "t":
+                        mask_sched_constraint &= CppConstraint(
+                            f"!(t.is_group_mode && {GFX125_QR_TDM_PINGPONG_GROUP_SINK_RANGE})"
+                        )
                     if mask == "causal":
                         # Under -m generic, shifted-right causal (window_size_left < 0 &&
                         # window_size_right != 0) keeps qr_tdm; finite lower-left windows
