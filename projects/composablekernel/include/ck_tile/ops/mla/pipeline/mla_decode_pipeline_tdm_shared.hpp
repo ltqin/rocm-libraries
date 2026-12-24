@@ -192,12 +192,6 @@ struct MlaDecodePipelineTdmShared : MlaDecodeTdmBase<Problem_>
             }
             block_sync_lds();
 
-            if constexpr(kSteady)
-            {
-                lds_flush(smem);
-                issue_tile(i_tile + 2);
-            }
-
             HalfOperand p_old[kGroups][2];
             const LdsBytes p_there = p_of(i_tile + 1);
             const auto load_p      = [&](auto t) {
@@ -211,20 +205,34 @@ struct MlaDecodePipelineTdmShared : MlaDecodeTdmBase<Problem_>
             if constexpr(kHasPV)
                 load_p(number<0>{});
 
+            float maxs[kGroups][kNumWaves];
+            if constexpr(kHasQK)
+            {
+                const LdsBytes max_there = max_of(i_tile);
+                static_for<0, kGroups, 1>{}([&](auto g) {
+                    static_for<0, kNumWaves, 1>{}([&](auto w) {
+                        maxs[g][w] = Base::template LoadLds<float>(
+                            max_there + (g * kMaxGroupBytes + w * kMaxWaveBytes));
+                    });
+                });
+            }
+
+            // the flush waits for the reads above, whose results are the next thing needed
+            if constexpr(kSteady)
+            {
+                lds_flush(smem);
+                issue_tile(i_tile + 2);
+            }
+
             // P of tile i - 1 is relative to the row max before this, so O moves after PV
             bool rescale = false;
             float shrink[kGroups];
             if constexpr(kHasQK)
             {
-                const LdsBytes maxs = max_of(i_tile);
                 float m[kGroups];
                 static_for<0, kGroups, 1>{}([&](auto g) {
-                    m[g] = Base::template LoadLds<float>(maxs + g * kMaxGroupBytes);
-                    static_for<1, kNumWaves, 1>{}([&](auto w) {
-                        m[g] = max(m[g],
-                                   Base::template LoadLds<float>(
-                                       maxs + (g * kMaxGroupBytes + w * kMaxWaveBytes)));
-                    });
+                    m[g] = maxs[g][0];
+                    static_for<1, kNumWaves, 1>{}([&](auto w) { m[g] = max(m[g], maxs[g][w]); });
                     rescale |= m[g] - row_max[g] > Base::kMaxLead;
                 });
                 if(rescale)
