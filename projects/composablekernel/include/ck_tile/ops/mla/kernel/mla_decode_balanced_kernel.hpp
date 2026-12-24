@@ -40,8 +40,7 @@ struct MlaDecodeBalancedKernel : MlaDecodeKernelBase<Pipeline_>
     using GroupCombine              = BlockMlaDecodeCombine<ODataType, LSEDataType, kM0, kHdimV>;
     static constexpr index_t kRadix = GroupCombine::kRadix;
     static_assert(GroupCombine::GetSmemSize() <= Pipeline::GetSmemSize());
-    static constexpr index_t kMaxLevels = 4;
-    static constexpr index_t kMaxShares = kRadix * kRadix * kRadix * kRadix;
+    static constexpr index_t kMaxLevels = 4; // enough for kRadix^kMaxLevels shares
 
     CK_TILE_HOST_DEVICE static constexpr long_index_t GetNumSlots(index_t max_rows,
                                                                   index_t num_shares)
