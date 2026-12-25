@@ -80,7 +80,7 @@ struct FmhaTdmSchedProblemView<Problem, true>
 
 } // namespace detail
 
-// Hand-scheduled gfx125 TDM pipeline for native 16-bit D64/V64 and D128/D192 x V128.
+// Hand-scheduled gfx125 TDM pipeline for native 16-bit D64/V64, D128/D192 x V128 and D256/V256.
 // Separate template instantiations keep finite virtual-sink normalization out of
 // the generated no-sink kernel's register allocation; 3-slot M256 specializations
 // default EnableVirtualSink_ to false so default-argument callers visibly reject sink_ptr.

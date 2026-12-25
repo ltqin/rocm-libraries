@@ -666,7 +666,11 @@ endforeach()
             )
             if "-mllvm" in match.group(1)
         ]
-        self.assertEqual(len(blocks), 3)
+        expert = "-mllvm -amdgpu-expert-scheduling-mode"
+        skip_uniform = "-mllvm -structurizecfg-skip-uniform-regions"
+        # In file order: fwd, paged, sink, and the extra option of the d128_n128 sink.
+        expected = [{expert, skip_uniform}, {expert}, {expert}, {skip_uniform}]
+        self.assertEqual(len(blocks), len(expected))
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             lines = [
@@ -694,11 +698,11 @@ endforeach()
                 )
             }
         self.assertEqual(len(commands), len(blocks))
-        for idx, cmd in enumerate(commands.values()):
+        for idx, flags in enumerate(expected):
+            cmd = commands[f"target_{idx}.cpp"]
             tokens = shlex.split(cmd)
             with self.subTest(block_index=idx, command=cmd):
-                self.assertIn("-mllvm -amdgpu-expert-scheduling-mode", cmd)
-                self.assertIn("-mllvm -structurizecfg-skip-uniform-regions", cmd)
+                self.assertEqual({f for f in (expert, skip_uniform) if f in cmd}, flags)
                 for pos, tok in enumerate(tokens):
                     if tok.startswith(("-amdgpu-", "-structurizecfg-")):
                         self.assertGreater(pos, 0)
@@ -4982,9 +4986,7 @@ class TestQrTdmSchedTileDispatchAndSpanBounds(unittest.TestCase):
                 seqlen_k=k,
                 **mask,
             )
-            with self.subTest(
-                dtype=dtype, hdim=hdim, blocks=blocks, k=k, mask=mask
-            ):
+            with self.subTest(dtype=dtype, hdim=hdim, blocks=blocks, k=k, mask=mask):
                 tile = tile_of[dispatch.run(**args)[0]]
                 self.assertEqual(tile.F_bm0, expected[0])
                 if expected[1] is not None:

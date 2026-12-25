@@ -502,12 +502,14 @@ if(SUPPORTED_GPU_TARGETS MATCHES "gfx125")
                     CK_TILE_FMHA_QR_TDM_SCHED_PAGED_TEST_TILE_N=${tile_n})
                 target_compile_options(${target} PRIVATE -Wno-float-equal
                     "SHELL:-mllvm -amdgpu-expert-scheduling-mode"
-                    "SHELL:-mllvm -structurizecfg-skip-uniform-regions"
                     -fgpu-flush-denormals-to-zero)
                 if(dtype STREQUAL "fp16")
                     target_compile_definitions(${target} PRIVATE
                         CK_TILE_FMHA_QR_TDM_SCHED_PAGED_TEST_FP16=1)
                 endif()
+                list(APPEND FMHA_QR_TDM_SCHED_RESOURCE_TARGETS ${target})
+                list(APPEND FMHA_QR_TDM_SCHED_RESOURCE_MIN_KERNELS 1)
+                list(APPEND FMHA_QR_TDM_SCHED_RESOURCE_MIN_D128_512_KERNELS 0)
             endif()
         endforeach()
     endforeach()
@@ -554,8 +556,12 @@ if(SUPPORTED_GPU_TARGETS MATCHES "gfx125")
                 endif()
                 target_compile_options(${target} PRIVATE -Wno-float-equal
                     "SHELL:-mllvm -amdgpu-expert-scheduling-mode"
-                    "SHELL:-mllvm -structurizecfg-skip-uniform-regions"
                     -fgpu-flush-denormals-to-zero)
+                # As the generated sources (fmha_fwd_source_flags.cmake).
+                if(geometry STREQUAL "d128_n128")
+                    target_compile_options(${target} PRIVATE
+                        "SHELL:-mllvm -structurizecfg-skip-uniform-regions")
+                endif()
                 list(APPEND FMHA_QR_TDM_SCHED_RESOURCE_TARGETS ${target})
                 list(APPEND FMHA_QR_TDM_SCHED_RESOURCE_MIN_KERNELS 1)
                 if(geometry STREQUAL "d128_n128")
