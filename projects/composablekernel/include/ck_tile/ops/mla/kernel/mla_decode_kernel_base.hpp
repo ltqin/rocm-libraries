@@ -71,7 +71,7 @@ struct MlaDecodeKernelBase
     // its own.
     CK_TILE_DEVICE static void LoadArguments(const Kargs& kargs)
     {
-        __builtin_amdgcn_s_setreg(1 | (24 << 6), 1);
+        enable_scalar_prefetch();
         asm volatile("" ::"s"(kargs.num_splits),
                      "s"(kargs.nhead),
                      "s"(kargs.page_size),
@@ -189,17 +189,18 @@ struct MlaDecodeKernelBase
             o_at[g]     = o + at;
             o_offs[g]   = at * sizeof(ODataType);
             lse_offs[g] = rows[g] * sizeof(LSEDataType);
-            // without a visible token the row sum is 0 and so is O
-            const float rcp = part.row_sum > 0.f ? 1.f / part.row_sum : 0.f;
+            // Without a visible token the row sum is 0 and so is O. A NaN goes on to O and the LSE.
+            const bool empty = part.row_sum == 0.f;
+            const float rcp  = empty ? 0.f : 1.f / part.row_sum;
             static_for<0, kSteps, 1>{}([&](auto i) {
                 thread_buffer<ODataType, kDims> v;
                 static_for<0, kDims, 1>{}(
                     [&](auto j) { v(j) = type_convert<ODataType>(part.o[i][index_t{j}] * rcp); });
                 o_out[g][i] = bit_cast<Bits>(v);
             });
-            constexpr float kLn2    = static_cast<float>(1.0 / C_LOG2E);
-            lse_out[g][number<0>{}] = part.row_sum > 0.f ? part.row_max * kLn2 + log(part.row_sum)
-                                                         : -numeric<float>::infinity();
+            constexpr float kLn2 = static_cast<float>(1.0 / C_LOG2E);
+            lse_out[g][number<0>{}] =
+                empty ? -numeric<float>::infinity() : part.row_max * kLn2 + log(part.row_sum);
         });
         __builtin_amdgcn_sched_barrier(0);
         const auto store_o = [&](auto g) {

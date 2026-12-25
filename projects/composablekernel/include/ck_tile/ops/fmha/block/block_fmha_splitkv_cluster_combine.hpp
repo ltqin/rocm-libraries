@@ -304,14 +304,15 @@ struct BlockFmhaSplitKVClusterCombine
                         lse[j][s] = s < num_parts ? lse[j][s] : -numeric<LSEDataType>::infinity();
                         lse_max   = max(lse_max, lse[j][s]);
                     });
-                    // a row without keys in any partial is all zeros
-                    const bool empty = lse_max == -numeric<LSEDataType>::infinity();
-                    LSEDataType sum  = 0;
-                    OaccVec acc      = {};
+                    // A row without keys in any partial is all zeros: with its LSEs of -inf over 0
+                    // all weights are 0. Those of a NaN are NaN, which max passes over.
+                    const LSEDataType lse_base =
+                        lse_max == -numeric<LSEDataType>::infinity() ? LSEDataType(0) : lse_max;
+                    LSEDataType sum = 0;
+                    OaccVec acc     = {};
                     static_for<0, kParts, 1>{}([&](auto s) {
                         const LSEDataType w =
-                            empty ? LSEDataType(0)
-                                  : ck_tile::exp2((lse[j][s] - lse_max) * log2e_v<LSEDataType>);
+                            ck_tile::exp2((lse[j][s] - lse_base) * log2e_v<LSEDataType>);
                         sum += w;
                         OaccVec p = {};
                         static_for<0, kDims, 1>{}([&](auto d) {
@@ -319,11 +320,10 @@ struct BlockFmhaSplitKVClusterCombine
                         });
                         acc += w * p;
                     });
-                    const LSEDataType rcp = empty ? LSEDataType(0) : LSEDataType(1) / sum;
+                    const LSEDataType rcp =
+                        sum == LSEDataType(0) ? LSEDataType(0) : LSEDataType(1) / sum;
                     // taken only where the lse is stored
-                    const auto lse_row = [&]() {
-                        return empty ? lse_max : ck_tile::log(sum) + lse_max;
-                    };
+                    const auto lse_row = [&]() { return ck_tile::log(sum) + lse_base; };
 
                     if constexpr(kToOutput)
                     {

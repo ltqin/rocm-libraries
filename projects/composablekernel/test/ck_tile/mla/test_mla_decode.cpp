@@ -256,6 +256,44 @@ TEST_F(MlaDecode, RepeatedLaunchesShareTheWorkspace)
     }
 }
 
+// No sequence has a page, and the page table no entry.
+TEST_F(MlaDecode, NoKeysAtAll)
+{
+    for(int tile : kTiles)
+        for(int page_size : {1, 64})
+            for(int n : {1, 4, 32, kMlaBalanced})
+            {
+                SCOPED_TRACE(testing::Message()
+                             << "tile " << tile << ", page size " << page_size << ", splits " << n);
+                expect_matches_reference({0, 0}, 16, page_size, true, kScale, {tile, n});
+            }
+}
+
+// A NaN in a row of Q shows in all of that row's results, and in no other row.
+TEST_F(MlaDecode, NanQueriesGiveNan)
+{
+    constexpr int kNanHead = 3;
+    auto p                 = make_mla_decode_problem({1}, {2000}, 16, 64, kScale, true, 59);
+    for(int d = 0; d < kMlaHdimQK; ++d)
+        p.q(0, kNanHead, d) = ck_tile::numeric<ck_tile::bf16_t>::quiet_NaN();
+    const ck_tile::stream_config config{nullptr, false};
+    for(int tile : kTiles)
+        for(int n : {1, 4, 16, 32, kMlaBalanced})
+        {
+            SCOPED_TRACE(testing::Message() << "tile " << tile << ", splits " << n);
+            auto o   = p.make_o();
+            auto lse = p.make_lse();
+            ASSERT_GE(run_mla_decode(p, {tile, n}, true, config, o, lse).time_ms, 0.f);
+            for(int h = 0; h < 16; ++h)
+            {
+                EXPECT_EQ(std::isnan(lse(0, h)), h == kNanHead) << h;
+                for(int d = 0; d < kMlaHdimV; ++d)
+                    ASSERT_EQ(std::isnan(ck_tile::type_convert<float>(o(0, h, d))), h == kNanHead)
+                        << h << ", " << d;
+            }
+        }
+}
+
 // Scores far apart: the row max rises by more than fp32 can hold in O without the rescale.
 TEST_F(MlaDecode, LargeScale) { expect_matches_reference({1024}, 16, 64, true, 4.f); }
 
@@ -271,4 +309,6 @@ TEST_F(MlaDecode, UnsupportedArgumentsAreRejected)
     };
     expect_rejected(make_mla_decode_problem({1}, {100}, 129, 64, kScale, true, 1));
     expect_rejected(make_mla_decode_problem({65}, {100}, 16, 64, kScale, true, 1));
+    expect_rejected(make_mla_decode_problem({1}, {100}, 16, 64, 0.f, true, 1));
+    expect_rejected(make_mla_decode_problem({1}, {100}, 16, 64, -kScale, true, 1));
 }

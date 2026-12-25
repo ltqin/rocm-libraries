@@ -246,13 +246,15 @@ inline mla_decode_run run_mla_decode(const mla_decode_problem& p,
     lse_dev.SetValue<uint32_t>(0x7fffffff);
 
     mla_decode_args args{};
-    args.q_ptr             = q.GetDeviceBuffer();
-    args.kv_ptr            = kv.GetDeviceBuffer();
-    args.o_ptr             = o_dev.GetDeviceBuffer();
-    args.lse_ptr           = has_lse ? lse_dev.GetDeviceBuffer() : nullptr;
-    args.qo_indptr         = static_cast<const int32_t*>(qo_indptr.GetDeviceBuffer());
-    args.kv_indptr         = static_cast<const int32_t*>(kv_indptr.GetDeviceBuffer());
-    args.kv_indices        = static_cast<const int32_t*>(kv_indices.GetDeviceBuffer());
+    args.q_ptr     = q.GetDeviceBuffer();
+    args.kv_ptr    = kv.GetDeviceBuffer();
+    args.o_ptr     = o_dev.GetDeviceBuffer();
+    args.lse_ptr   = has_lse ? lse_dev.GetDeviceBuffer() : nullptr;
+    args.qo_indptr = static_cast<const int32_t*>(qo_indptr.GetDeviceBuffer());
+    args.kv_indptr = static_cast<const int32_t*>(kv_indptr.GetDeviceBuffer());
+    // a table without entries has no address
+    args.kv_indices =
+        p.kv_indices.empty() ? nullptr : static_cast<const int32_t*>(kv_indices.GetDeviceBuffer());
     args.kv_last_page_lens = static_cast<const int32_t*>(last_lens.GetDeviceBuffer());
     args.batch             = p.batch();
     args.total_q           = p.total_q();
@@ -285,7 +287,8 @@ inline mla_decode_run run_mla_decode(const mla_decode_problem& p,
     return r;
 }
 
-// rtol is one bf16 ulp: O is computed from bf16 P and rounded once more.
+// rtol is the most a bf16 ulp is of a value, 2^-7. atol is for the values of O that are small
+// because the tokens they average cancel out: their error is one of the tokens' P.
 inline bool check_mla_decode(const ck_tile::HostTensor<ck_tile::bf16_t>& o,
                              const ck_tile::HostTensor<float>& lse,
                              bool has_lse,

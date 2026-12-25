@@ -122,6 +122,8 @@ std::string mla_decode_unsupported_reason(const mla_decode_args& a)
         return "rows_per_tile is not 16, 32, 64 or 128";
     if(a.page_size < 1)
         return "empty pages";
+    if(!(a.sm_scale > 0.f))
+        return "sm_scale is not positive";
     if(a.workspace_ptr == nullptr && mla_decode_get_workspace_size(a, mla_decode_get_limits()) > 0)
         return "no workspace";
     return {};

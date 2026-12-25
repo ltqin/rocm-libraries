@@ -252,3 +252,16 @@ TEST(MlaDecodeWorkspace, HoldsPartialsAndCounters)
     EXPECT_EQ(mla_decode_get_workspace_size(a, kFullDevice),
               std::size_t{2 * 2 * 16 * 16} * (1024 + 4) + 2 * 2 * 16 * 4);
 }
+
+TEST(MlaDecodeWorkspace, EmptyCallsNeedNone)
+{
+    for(int field = 0; field < 4; ++field)
+    {
+        auto a                       = make_args(1, 16, 1, 8192);
+        (field == 0   ? a.batch
+         : field == 1 ? a.nhead
+         : field == 2 ? a.max_seqlen_q
+                      : a.page_size) = 0;
+        EXPECT_EQ(mla_decode_get_workspace_size(a, kFullDevice), 0u);
+    }
+}

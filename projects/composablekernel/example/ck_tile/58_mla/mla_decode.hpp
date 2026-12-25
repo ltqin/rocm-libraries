@@ -107,6 +107,10 @@ inline ck_tile::index_t mla_decode_legal_num_splits(ck_tile::index_t n,
 inline mla_decode_plan mla_decode_get_plan(const mla_decode_args& a,
                                            const mla_decode_limits& limits)
 {
+    // nothing to cut; mla_decode does not launch such a call
+    if(a.batch < 1 || a.nhead < 1 || a.max_seqlen_q < 1 || a.page_size < 1)
+        return {16, 1};
+
     const int64_t rows  = static_cast<int64_t>(a.nhead) * a.max_seqlen_q;
     const auto tiles_of = [&](int64_t rows_per_tile) {
         return std::max<int64_t>(a.batch * ck_tile::integer_divide_ceil(rows, rows_per_tile), 1);

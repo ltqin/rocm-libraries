@@ -310,7 +310,8 @@ struct MlaDecodeTdmBase
               token(token_),
               i_page(token_ / range_.page_size),
               in_page(token_ % range_.page_size),
-              page(Load())
+              // an empty sequence has no page 0 either
+              page(token_ < range_.end ? LoadPageId(range_, i_page) : 0)
         {
         }
         CK_TILE_DEVICE void Advance(index_t num_tokens)
@@ -322,14 +323,8 @@ struct MlaDecodeTdmBase
                 in_page -= range.page_size;
                 i_page += 1;
             }
-            page = Load();
-        }
-
-        private:
-        // tokens past the range have no page, and page 0 of the table stands in
-        CK_TILE_DEVICE int32_t Load() const
-        {
-            return LoadPageId(range, token < range.end ? i_page : 0);
+            // tokens past the range have no page, and page 0 of the table stands in
+            page = LoadPageId(range, token < range.end ? i_page : 0);
         }
     };
 

@@ -12,7 +12,7 @@ namespace ck_tile {
 // rows of kHdimV elements of O, divided by the row sum, and the LSE of the rows.
 //
 // The partials come to LDS as whole tiles, kChunkRows rows of all of them at a time: scattered
-// global loads of that much take several times as long. One chunk is combined while the next one is
+// global loads of that much take longer. One chunk is combined while the next one is
 // on its way. A lane combines a row of a chunk, kLaneDims of its dims.
 template <typename ODataType_, typename LSEDataType_, index_t kM0_, index_t kHdimV_>
 struct BlockMlaDecodeCombine
@@ -154,9 +154,10 @@ struct BlockMlaDecodeCombine
             static_for<0, kRadix, 1>{}([&](auto s) {
                 lse_max = max(lse_max, LoadLse(lse_at, min(index_t{s}, count - 1)));
             });
-            // a row without a visible token in any partial is all zeros
-            const bool empty = lse_max == -numeric<float>::infinity();
-            float sum        = 0.f;
+            // A row without a visible token in any partial is all zeros: with its LSEs of -inf over
+            // 0 all weights are 0. Those of a NaN are NaN, which max passes over.
+            const float lse_base = lse_max == -numeric<float>::infinity() ? 0.f : lse_max;
+            float sum            = 0.f;
 
             const MlaLdsBytes from = lds + ((i_chunk & 1) * kChunkBytes + lane_row * kRowPitch +
                                             i_block * kLaneDims * sizeof(ODataType));
@@ -180,7 +181,7 @@ struct BlockMlaDecodeCombine
             {
                 const auto part = next;
                 load(min(s + 1, count - 1));
-                const float w = empty ? 0.f : exp2((LoadLse(lse_at, s) - lse_max) * log2e_v<float>);
+                const float w = exp2((LoadLse(lse_at, s) - lse_base) * log2e_v<float>);
                 // All to fp32 first, by hand: the compiler makes a chain of dependent instructions
                 // of every pair.
                 float x[kLaneDims];
@@ -193,7 +194,7 @@ struct BlockMlaDecodeCombine
                 static_for<0, kLaneDims, 1>{}([&](auto d) { acc[d] += w * x[d]; });
                 sum += w;
             }
-            const float rcp = empty ? 0.f : 1.f / sum;
+            const float rcp = sum == 0.f ? 0.f : 1.f / sum;
 
             static_for<0, kLoads, 1>{}([&](auto i) {
                 Values v;
@@ -201,7 +202,7 @@ struct BlockMlaDecodeCombine
                     [&](auto d) { v[d] = type_convert<ODataType>(acc[i * kLoadDims + d] * rcp); });
                 done.o[i] = bit_cast<Bits>(v);
             });
-            done.lse = empty ? lse_max : log(sum) + lse_max;
+            done.lse = log(sum) + lse_base;
         }
         store_chunk(num_chunks - 1);
         // a wave ahead of the others must not touch the LDS they read
