@@ -27,6 +27,7 @@ from codegen.cpp_symbol_map import (
 from codegen.utils import check_duplicates_and_paddings, if_, indent, update_file
 
 from codegen.ops.fmha_fwd import (
+    SCOPED_STREAM_DEVICE,
     CppConstraint,
     FmhaFwdTileSize,
     DTYPE_BITS,
@@ -199,15 +200,14 @@ static int prefill_cluster_splits(const fmha_fwd_splitkv_args& a)
 {{
 #if CK_TILE_ENABLE_CLUSTER_LAUNCH
     using k_ = fmha_kernel;
-    if(!k_::kPrefillClusterCombine || a.max_seqlen_q < 2 || a.o_ptr == nullptr)
+    if(!k_::kPrefillClusterCombine || a.max_seqlen_q < 2 || a.o_ptr == nullptr ||
+       a.num_splits < 2 || k_::kMaxClusterSplits < a.num_splits ||
+       ck_tile::get_max_cluster_size() < a.num_splits)
         return 0;
     // on the 64-row tile, a cluster for every CU or more is slower than the combine kernel
     constexpr int kM0 = k_::FmhaPipeline::kM0;
-    if(kM0 == 64 && static_cast<int64_t>(ck_tile::get_num_cus()) <=
+    if(kM0 == 64 && int64_t{{ck_tile::get_num_cus_and_xccs().first}} <=
                         int64_t{{a.batch}} * a.nhead_q * ck_tile::integer_divide_ceil(a.max_seqlen_q, kM0))
-        return 0;
-    const int max_cluster = std::min<int>(ck_tile::get_max_cluster_size(), k_::kMaxClusterSplits);
-    if(a.num_splits < 2 || max_cluster < a.num_splits)
         return 0;
     return a.num_splits;
 #else
@@ -445,6 +445,12 @@ std::string fmha_fwd_splitkv_combine_get_name_<trait_{F_idx}, {F_arch.tag}>()
 """
 
 FMHA_FWD_SPLITKV_API_FILENAME = "fmha_fwd_splitkv_api.cpp"
+SPLITKV_API_HEADER = (
+    FMHA_FWD_KERNEL_HEADER
+    + "\nnamespace {\n"
+    + SCOPED_STREAM_DEVICE
+    + "} // namespace\n"
+)
 FMHA_FWD_SPLITKV_API = """
 #include <iostream>
 
@@ -496,6 +502,8 @@ float fmha_fwd_splitkv_(const ck_tile::stream_config& s, fmha_fwd_splitkv_args a
 }}
 
 float fmha_fwd_splitkv(fmha_fwd_splitkv_traits t, fmha_fwd_splitkv_args a, const ck_tile::stream_config& s) {{
+    // a cluster launch takes the kernel of the current device
+    ScopedStreamDevice stream_device_guard(s.stream_id_);
     float r = -1;
 
     // the vectorized pages (sglang's 5D shuffle): the fp8bf16 d128 batch-mode instances only, one 64-token page per tile,
@@ -917,7 +925,7 @@ class FmhaFwdSplitKVApiPool:
         if not per_arch:
             # empty string we add some ignore to suppress warning in api
             per_arch = "(void)t; (void)s; (void)a;"
-        return FMHA_FWD_KERNEL_HEADER + FMHA_FWD_SPLITKV_API.format(
+        return SPLITKV_API_HEADER + FMHA_FWD_SPLITKV_API.format(
             F_dispatch=indent(per_arch)
         )
 

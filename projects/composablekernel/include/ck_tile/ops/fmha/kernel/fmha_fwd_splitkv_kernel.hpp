@@ -164,7 +164,8 @@ struct FmhaFwdSplitKVKernel
     // Prefill tiles (rows of one Q head) can combine their splits the same way when launched
     // as one cluster a tile; kargs.prefill_combine.o_ptr selects it at launch. The combine clips
     // to seqlen_q and hdim_v (a multiple of 8, as dispatch requires) itself, so the padding of the
-    // instance does not matter.
+    // instance does not matter. The output has the type of Q, as in every FP16 and BF16
+    // configuration.
     static constexpr bool kPrefillClusterCombine =
         !kClusterCombine && !kMergeNumHeadGroupsSeqLenQ && !kIsGroupMode && !kIsPagedKV &&
         kUsesTdmAffineDramPath && std::is_same_v<ODataType, OaccDataType> &&
