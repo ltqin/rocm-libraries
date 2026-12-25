@@ -110,7 +110,7 @@ float fmha_fwd_pagedkv_<trait_{F_idx}, {F_arch.tag}>(const ck_tile::stream_confi
 {{
     using k_ = fmha_kernel_{F_idx};
 {F_occupancy_contract}    if(s.log_level_ > 0)
-        std::cout << ", {F_kname}" << std::flush;
+        std::cout << ", " << {F_kname} << std::flush;
     auto [kargs, grids] = fmha_fwd_pagedkv_create_kargs_and_grids<k_>(a);
     const dim3 blocks                      = k_::BlockSize();
     constexpr ck_tile::index_t kBlockPerCu = k_::kBlockPerCu;
@@ -126,15 +126,18 @@ float fmha_fwd_pagedkv(fmha_fwd_pagedkv_traits& t, fmha_fwd_pagedkv_args& a, con
     float r = -1;
 
     [[maybe_unused]] const std::string device_name = ck_tile::get_device_name();
-    [[maybe_unused]] const auto num_cus =
-        static_cast<ck_tile::index_t>(ck_tile::GetFmhaFwdCuXccTopology(s.stream_id_).first);
-    [[maybe_unused]] auto get_num_blocks = [&](ck_tile::index_t kM0) {{
-        return a.batch * a.nhead_q * ck_tile::integer_divide_ceil(a.max_seqlen_q, kM0);
-    }};
-
+{F_grid}
 {F_dispatch}
     return r;
 }}
+"""
+
+# Grid of the launch, for the tile constraints that need it.
+FMHA_FWD_API_GRID = """    const auto num_cus =
+        static_cast<ck_tile::index_t>(ck_tile::GetFmhaFwdCuXccTopology(s.stream_id_).first);
+    auto get_num_blocks = [&](ck_tile::index_t kM0) {
+        return a.batch * a.nhead_q * ck_tile::integer_divide_ceil(a.max_seqlen_q, kM0);
+    };
 """
 
 FMHA_FWD_API_INNER_DISPATCH = """{F_if}((t.is_group_mode == {F_mode}) && (t.is_v_rowmajor == {F_vlayout}) && (t.has_logits_soft_cap == {F_logits}) && ({F_mask_check}) && (t.bias_type == {F_bias_check}) && (t.has_lse == {F_lse})  && (t.use_pagedkv == {F_pagedkv}) && (t.do_fp8_static_quant == {F_squant}) && (t.skip_min_seqlen_q == {F_skip}) && (t.has_sink == {F_sink}) &&
@@ -445,7 +448,10 @@ class FmhaFwdApiPool:
         if not per_arch:
             # empty string we add some ignore to suppress warning in api
             per_arch = "(void)t; (void)s; (void)a;"
-        return FMHA_FWD_KERNEL_HEADER + FMHA_FWD_API.format(F_dispatch=indent(per_arch))
+        return FMHA_FWD_KERNEL_HEADER + FMHA_FWD_API.format(
+            F_grid=FMHA_FWD_API_GRID if "num_cus" in per_arch else "",
+            F_dispatch=indent(per_arch),
+        )
 
 
 @dataclass
@@ -534,7 +540,12 @@ class FmhaFwdKernel:
             F_mask=get_mask_map(self.mask_impl)[self.F_pipeline.F_mask],
             F_mode=MODE_MAP[self.F_mode],
             F_pipeline=FMHA_FWD_PAGEDKV_PIPELINE_MAP[self.F_pipeline.tag],
-            F_kname=self.name,
+            # GetName() of a qr_pagedkv_tdm_sched kernel does not tell its sink logit.
+            F_kname=(
+                f'"{self.name}"'
+                if self.F_pipeline.tag == "qr_pagedkv_tdm_sched"
+                else "k_::GetName()"
+            ),
             # As for qr_tdm_sched: a sink instance enables the virtual sink (the sink_ptr
             # logit) and leaves mask sink tokens out of the problem.
             F_mask_sink=BOOL_MAP[
