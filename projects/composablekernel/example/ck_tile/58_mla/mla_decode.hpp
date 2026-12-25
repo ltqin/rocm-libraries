@@ -44,8 +44,8 @@ struct mla_decode_args
     // sequences by their length instead. A count the kernel cannot combine is lowered to the next
     // one it can.
     ck_tile::index_t num_kv_splits;
-    // Rows (query token, head) of a workgroup's tile: 16, 32 or 64, 0 to let mla_decode_get_plan
-    // choose.
+    // Rows (query token, head) of a workgroup's tile: 16, 32, 64 or 128, 0 to let
+    // mla_decode_get_plan choose.
     ck_tile::index_t rows_per_tile;
 
     // Never derived from the 576 dims: it is mscale^2 / sqrt(qk_nope_head_dim + qk_rope_head_dim)
@@ -81,6 +81,8 @@ struct mla_decode_plan
 inline constexpr ck_tile::index_t kMlaBalanced = -1;
 
 inline constexpr ck_tile::index_t kMlaMinTokensPerSplit = 64;
+// KV tokens per CU, counted for tiles of 64 rows, from which on tiles of 128 are faster.
+inline constexpr ck_tile::index_t kMlaMinTokensOfTallTile = 6144;
 // What the combine of a balanced plan takes longer, in tokens of a workgroup.
 inline constexpr ck_tile::index_t kMlaBalanceCost = 1000;
 // A tile's splits form one cluster, or up to kMlaMaxClusters clusters of kMlaClusterSplits.
@@ -117,6 +119,15 @@ inline mla_decode_plan mla_decode_get_plan(const mla_decode_args& a,
         while(plan.rows_per_tile < 64 && plan.rows_per_tile < rows &&
               tiles_of(plan.rows_per_tile) * kMlaClusterSplits > limits.num_cu)
             plan.rows_per_tile *= 2;
+
+        // The tile of 128 rows reads the KV from memory once where two of 64 read it twice, but
+        // takes longer to start and to end: for CUs with much KV to go through.
+        const int64_t tokens = a.max_seqlen_k > 0
+                                   ? a.max_seqlen_k
+                                   : static_cast<int64_t>(a.num_kv_indices) * a.page_size / a.batch;
+        if(plan.rows_per_tile == 64 && rows > 64 &&
+           tokens * tiles_of(64) >= int64_t{kMlaMinTokensOfTallTile} * limits.num_cu)
+            plan.rows_per_tile = 128;
     }
 
     // What a balanced plan has for the whole batch: a share per CU and tile of a sequence's rows.

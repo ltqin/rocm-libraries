@@ -3,7 +3,6 @@
 
 #pragma once
 
-#include "ck_tile/ops/mla/block/block_mla_decode_combine.hpp"
 #include "ck_tile/ops/mla/kernel/mla_decode_kernel_base.hpp"
 
 namespace ck_tile {
@@ -37,9 +36,8 @@ struct MlaDecodeBalancedKernel : MlaDecodeKernelBase<Pipeline_>
 
     // What starting on a sequence costs, in tokens of its KV.
     static constexpr index_t kSequenceCost = 128;
-    using GroupCombine              = BlockMlaDecodeCombine<ODataType, LSEDataType, kM0, kHdimV>;
-    static constexpr index_t kRadix = GroupCombine::kRadix;
-    static_assert(GroupCombine::GetSmemSize() <= Pipeline::GetSmemSize());
+    using typename Base::GroupCombine;
+    static constexpr index_t kRadix     = GroupCombine::kRadix;
     static constexpr index_t kMaxLevels = 4; // enough for kRadix^kMaxLevels shares
 
     CK_TILE_HOST_DEVICE static constexpr long_index_t GetNumSlots(index_t max_rows,
@@ -248,22 +246,26 @@ struct MlaDecodeBalancedKernel : MlaDecodeKernelBase<Pipeline_>
             if(step * kRadix < num_parts)
                 GroupCombine{}(o_part(first),
                                lse_part(first),
-                               step,
+                               static_cast<long_index_t>(step) * kM0,
                                count,
                                tile_rows,
                                o_part(first),
                                lse_part(first),
+                               0,
+                               1,
                                lane,
                                smem,
                                bool_constant<true>{});
             else
                 GroupCombine{}(o_part(first),
                                lse_part(first),
-                               step,
+                               static_cast<long_index_t>(step) * kM0,
                                count,
                                tile_rows,
                                out.o + static_cast<long_index_t>(row_begin) * kHdimV,
                                out.lse == nullptr ? nullptr : out.lse + row_begin,
+                               0,
+                               1,
                                lane,
                                smem,
                                bool_constant<false>{});

@@ -21,6 +21,7 @@ struct MlaDecodeKernel : MlaDecodeKernelBase<Pipeline_>
     using Base::kM0;
     using Base::kPartialRow;
     using typename Base::Combine;
+    using typename Base::GroupCombine;
     using typename Base::Kargs;
     using typename Base::ODataType;
     using typename Base::Pipeline;
@@ -127,7 +128,24 @@ struct MlaDecodeKernel : MlaDecodeKernelBase<Pipeline_>
                           rows,
                           get_lane_id());
 
-        if(kargs.num_splits <= kMaxClusterSplits)
+        if(kargs.num_splits <= min(GroupCombine::kRadix, kM0 / GroupCombine::kChunkRows))
+        {
+            const long_index_t first = i_tile * kM0;
+            cluster_sync_memory();
+            GroupCombine{}(reinterpret_cast<ODataType*>(parts.o + first * kPartialRow),
+                           parts.lse + first,
+                           rows,
+                           kargs.num_splits,
+                           min(num_rows - i_tile * kM0, kM0),
+                           out.o + first * kHdimV,
+                           out.lse == nullptr ? nullptr : out.lse + first,
+                           i_split,
+                           kargs.num_splits,
+                           get_lane_id(),
+                           smem,
+                           bool_constant<false>{});
+        }
+        else if(kargs.num_splits <= kMaxClusterSplits)
             Combine::Combine(parts, out, i_tile * kM0, i_split, kargs.num_splits, num_rows, kHdimV);
         else
         {

@@ -83,9 +83,9 @@ struct MlaDecodePipelineTdm : MlaDecodeTdmBase<Problem_>
         CK_TILE_DEVICE static bool StoresLse() { return get_warp_id() == 0; }
     };
 
-    // The row max ahead of the first visible token: finite, since a tile without one has the row
-    // max -inf and P is taken from the difference.
-    static constexpr float kNoMax = -1e30f;
+    // Operands are read this many steps ahead. Of 64 rows a step is four WMMAs, which covers the
+    // latency with fewer operands in registers.
+    static constexpr index_t kReadAhead = kM0 == 64 ? 4 : 6;
 
     // scale_log2: the softmax scale times log2(e). lane: the lane id.
     CK_TILE_DEVICE BlockResult operator()(const QRows& q_rows,
@@ -155,7 +155,7 @@ struct MlaDecodePipelineTdm : MlaDecodeTdmBase<Problem_>
             const LdsBytes q_base = Base::KBase(q_lds + g * kBlockBytes, lane);
             static_for<0, kKSteps, 1>{}([&](auto i) { q[g][i] = Base::LoadK(q_base, i); });
             static_for<0, kSteps, 1>{}([&](auto d) { o[g][d] = Result{0.f}; });
-            row_max[g]  = kNoMax;
+            row_max[g]  = Base::kNoMax;
             row_sum[g]  = 0.f;
             seen_end[g] = min(
                 range.end, range.seq_end - q_rows.NumHidden(q_rows.row_begin + g * 16 + lane_row));
@@ -170,8 +170,8 @@ struct MlaDecodePipelineTdm : MlaDecodeTdmBase<Problem_>
         constexpr index_t kMaxGroupBytes = 16 * sizeof(float);
         constexpr index_t kPGroupBytes   = Base::kWaveSize * 16;
 
-        typename Base::ReadAhead k;
-        typename Base::ReadAhead v;
+        typename Base::template ReadAhead<kReadAhead> k;
+        typename Base::template ReadAhead<kReadAhead> v;
         const auto k_loader = [&](index_t i_tile) {
             const LdsBytes base = Base::KBase(tile_at(i_tile) + i_wave * kBlockBytes, lane);
             return [base](auto i) { return Base::LoadK(base, i); };
@@ -184,20 +184,34 @@ struct MlaDecodePipelineTdm : MlaDecodeTdmBase<Problem_>
             };
         };
 
+        // see ReadAhead
+        const auto run =
+            [&](auto steps, auto phase, auto& ahead, auto load, auto use, auto between) {
+                constexpr index_t kNum = decltype(steps)::value;
+                constexpr index_t kPer = decltype(phase)::value;
+                if constexpr(kGroups == 4)
+                    ahead.template RunBatches<kNum, kPer, kGroups, 2>(load, use, between);
+                else
+                    ahead.template Run<kNum, kPer, kGroups>(load, use, between);
+            };
+
         // A steady round issues a transfer, so two tiles follow its own: every row sees all of its
         // tokens, see kMaxHidden.
         const auto run_round = [&](index_t i_tile, auto has_qk, auto has_pv, auto steady) {
             constexpr bool kSteady   = decltype(steady)::value;
             constexpr bool kHasQK    = decltype(has_qk)::value;
             constexpr bool kHasPV    = decltype(has_pv)::value;
-            constexpr index_t kAhead = Base::kReadAhead;
+            constexpr index_t kAhead = kReadAhead;
             const auto load_v        = v_loader(i_tile + kStages - 1);
 
             Result s[kGroups];
             if constexpr(kHasQK)
             {
                 static_for<0, kGroups, 1>{}([&](auto g) { s[g] = Result{0.f}; });
-                k.template Run<kKSteps, kKSteps, kGroups>(
+                run(
+                    number<kKSteps>{},
+                    number<kKSteps>{},
+                    k,
                     k_loader(i_tile),
                     [&](auto i, auto g, const Operand& operand) {
                         s[g] = Base::Wmma::wmma_intrinsic(operand, q[g][i], s[g]);
@@ -223,9 +237,9 @@ struct MlaDecodePipelineTdm : MlaDecodeTdmBase<Problem_>
                     m[g] = max(m[g], Base::SwapHalves(m[g])) * scale_log2;
                 });
                 const LdsBytes max_here = max_of(i_tile) + i_wave * kMaxWaveBytes;
-                if(lane < 16)
-                    static_for<0, kGroups, 1>{}(
-                        [&](auto g) { Base::StoreLds(max_here + g * kMaxGroupBytes, m[g]); });
+                // both halves of the wave store the same
+                static_for<0, kGroups, 1>{}(
+                    [&](auto g) { Base::StoreLds(max_here + g * kMaxGroupBytes, m[g]); });
             }
             block_sync_lds();
 
@@ -270,11 +284,13 @@ struct MlaDecodePipelineTdm : MlaDecodeTdmBase<Problem_>
             if constexpr(kHasQK)
             {
                 float m[kGroups];
+                float lead = 0.f; // the largest over the row max of all groups
                 static_for<0, kGroups, 1>{}([&](auto g) {
                     m[g] = maxs[g][0];
                     static_for<1, kNumWaves, 1>{}([&](auto w) { m[g] = max(m[g], maxs[g][w]); });
-                    rescale |= m[g] - row_max[g] > Base::kMaxLead;
+                    lead = max(lead, m[g] - row_max[g]);
                 });
+                rescale = lead > Base::kMaxLead;
                 if(rescale)
                     static_for<0, kGroups, 1>{}([&](auto g) {
                         const float gap  = m[g] - row_max[g];
@@ -301,7 +317,10 @@ struct MlaDecodePipelineTdm : MlaDecodeTdmBase<Problem_>
             if constexpr(kHasPV)
             {
                 const auto load_k = k_loader(i_tile + 1);
-                v.template Run<2 * kSteps, kSteps, kGroups>(
+                run(
+                    number<2 * kSteps>{},
+                    number<kSteps>{},
+                    v,
                     load_v,
                     [&](auto i, auto g, const Operand& operand) {
                         constexpr index_t d = i % kSteps;
@@ -347,6 +366,7 @@ struct MlaDecodePipelineTdm : MlaDecodeTdmBase<Problem_>
                     row_sum[g] += sum[g] + Base::SwapHalves(sum[g]);
                     Base::StoreLds(p_here + g * kPGroupBytes, bit_cast<HalfOperand>(p_new[g]));
                 });
+                wait_vmem_sources();
                 if(rescale)
                     static_for<0, kGroups, 1>{}([&](auto g) {
                         static_for<0, kSteps, 1>{}([&](auto d) { o[g][d] *= shrink[g]; });

@@ -41,7 +41,7 @@ layout: `qo_indptr`, `kv_indptr`, `kv_indices` and `kv_last_page_lens` describe 
 
 `mla_decode_get_plan` chooses, and `-tile` and `-num_splits` override it:
 
-* **Rows per tile** (16, 32 or 64): a row is a head of a query token. A tile reads the KV once for all
+* **Rows per tile** (16, 32, 64 or 128): a row is a head of a query token. A tile reads the KV once for all
   its rows, so tall tiles suit launches that fill the device, low ones those that leave CUs idle.
 * **KV splits per sequence**: workgroups work on ranges of a sequence's KV and combine their partial
   results in the same launch (`MlaDecodeKernel`).

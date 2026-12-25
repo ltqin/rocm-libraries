@@ -44,7 +44,7 @@ void expect_matches_reference(const std::vector<int32_t>& seqlens_k,
         forced);
 }
 
-constexpr int kTiles[] = {16, 32, 64};
+constexpr int kTiles[] = {16, 32, 64, 128};
 
 class MlaDecode : public ::testing::Test
 {

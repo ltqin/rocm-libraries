@@ -10,7 +10,7 @@
 
 namespace ck_tile {
 
-// The operand layouts and the LDS layout of the gfx1250 bf16 MLA decode pipeline, and how the KV
+// The operand layouts and the LDS layout of the gfx1250 bf16 MLA decode pipelines, and how the KV
 // gets to LDS and from there to the WMMAs.
 //
 // A KV row is copied to LDS once and read twice: along the row as the K operand of QK, and
@@ -157,9 +157,9 @@ struct MlaDecodeTdmBase
         return Join(LoadLdsTransposed(v_base0 + i * 32), LoadLdsTransposed(v_base1 + i * 32));
     }
 
-    // Operands are read kReadAhead steps ahead of the WMMAs that take them. A step of 64 rows is
-    // four WMMAs, which covers the latency with fewer operands in registers.
-    static constexpr index_t kReadAhead = kM0 == 64 ? 4 : 6;
+    // Waiting until this many vector ALU instructions are unfinished does not hold up a run of
+    // WMMAs.
+    static constexpr index_t kFreeWait = 4;
 
     // The operands in flight of a run of kSteps steps, a step being the kUses WMMAs that take the
     // same operand, read by load(i). Read issues one of the first kReadAhead reads, which can be
@@ -171,6 +171,7 @@ struct MlaDecodeTdmBase
     // WMMA. The registers they can get were last used by the step before, which wait_valu makes
     // sure is done with them; by then it is, or nearly. Other registers use must read for the last
     // time in the last WMMA, or in the last step of kPhase, where the wait is for all WMMAs.
+    template <index_t kReadAhead>
     struct ReadAhead
     {
         Operand v[kReadAhead];
@@ -205,7 +206,7 @@ struct MlaDecodeTdmBase
                 // A step of few WMMAs is too short: the operand before is kept from the reads.
                 constexpr bool kKeepsLast = kUses <= 2 && i > 0;
                 constexpr index_t kBehind = kKeepsLast ? kUses + kFirst : kFirst;
-                wait_valu<(i + 1) % kPhase == 0 ? 0 : kBehind>();
+                wait_valu<(i + 1) % kPhase == 0 ? 0 : min(kBehind, kFreeWait)>();
                 if constexpr(i + kReadAhead < kSteps)
                     v[i % kReadAhead] = load(number<i + kReadAhead>{});
                 between(i);
@@ -216,11 +217,66 @@ struct MlaDecodeTdmBase
                 static_for<kFirst, kUses, 1>{}([&](auto g) { use(i, g, operand); });
             });
         }
+        // The same kBatch steps at a time. The WMMAs of all steps of a batch run half before its
+        // reads and half behind, so that its own operands are not free yet, and those of the batch
+        // before have been for kBatch * kUses / 2 WMMAs, see kFreeWait. A step
+        // must not use an accumulator that the WMMA before has written.
+        template <index_t kSteps,
+                  index_t kPhase,
+                  index_t kUses,
+                  index_t kBatch,
+                  typename Load,
+                  typename Use,
+                  typename Between>
+        CK_TILE_DEVICE void RunBatches(Load load, Use use, Between between)
+        {
+            static_assert(kSteps >= kReadAhead && kSteps % kPhase == 0 && kSteps % kBatch == 0 &&
+                          kPhase % kBatch == 0 && kReadAhead % kBatch == 0 && kUses % 2 == 0);
+            constexpr index_t kHalf = kUses / 2;
+            static_for<0, kSteps, kBatch>{}([&](auto i) {
+                Operand operand[kBatch];
+                static_for<0, kBatch, 1>{}([&](auto b) { operand[b] = v[(i + b) % kReadAhead]; });
+                const auto run_half = [&](auto h) {
+                    static_for<0, kBatch, 1>{}([&](auto b) {
+                        static_for<h * kHalf, (h + 1) * kHalf, 1>{}(
+                            [&](auto g) { use(number<i + b>{}, g, operand[b]); });
+                    });
+                };
+                run_half(number<0>{});
+                // With one long step the register allocator puts copies between the WMMAs of its
+                // half, which read registers that the reads may get.
+                constexpr index_t kBehind = kBatch == 1 ? 1 : min(kBatch * kHalf, kFreeWait);
+                wait_valu<(i + kBatch) % kPhase == 0 ? 0 : kBehind>();
+                if constexpr(i + kReadAhead < kSteps)
+                    static_for<0, kBatch, 1>{}([&](auto b) {
+                        v[(i + b) % kReadAhead] = load(number<i + b + kReadAhead>{});
+                    });
+                static_for<0, kBatch, 1>{}([&](auto b) { between(number<i + b>{}); });
+                __builtin_amdgcn_sched_barrier(0);
+                run_half(number<1>{});
+            });
+        }
     };
+
+    // The row max ahead of the first visible token: finite, since a tile without one has the row
+    // max -inf and P is taken from the difference.
+    static constexpr float kNoMax = -1e30f;
 
     // The row max moves only when a tile exceeds it by more than this, in the log2 domain:
     // rescaling O takes a multiply per output, and P up to 2^kMaxLead does no harm in bf16.
     static constexpr float kMaxLead = 8.f;
+
+    // Fetches kBytes of the code that follows, from kBegin bytes on, while the wave has something
+    // else to wait for. A launch runs all but the main loop once: it would wait for memory every
+    // few instructions.
+    template <index_t kBegin, index_t kBytes>
+    CK_TILE_DEVICE static void PrefetchCode()
+    {
+        constexpr index_t kChunk = 4096; // of an instruction: 32 cache lines
+        static_for<0, kBytes / kChunk, 1>{}([](auto i) {
+            asm volatile("s_prefetch_inst_pc_rel %0, null, 31" ::"n"(kBegin + i * kChunk));
+        });
+    }
 
     // Until at most kInFlight transfers are not in LDS yet. The compiler does not know that reads
     // of LDS depend on that, and moves them ahead of the wait unless something holds it.

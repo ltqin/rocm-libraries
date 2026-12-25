@@ -28,7 +28,7 @@ if(GPU_TARGETS MATCHES "gfx125")
   find_package(Python3 COMPONENTS Interpreter REQUIRED)
   add_test(NAME test_ck_tile_mla_expert_mode_waits
            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_LIST_DIR}/check_expert_mode_waits.py
-                   --min-kernels 12 ${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/tile_mla_decode_assembly.dir)
+                   --min-kernels 16 ${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/tile_mla_decode_assembly.dir)
 
   add_custom_target(ck_tile_mla_tests DEPENDS
     test_ck_tile_mla_decode_host

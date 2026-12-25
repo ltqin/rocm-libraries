@@ -8,7 +8,7 @@
 
 namespace ck_tile {
 
-// One workgroup combines up to kRadix partial results of a tile of MLA decode. A partial has kM0
+// Combines up to kRadix partial results of a tile of MLA decode. A partial has kM0
 // rows of kHdimV elements of O, divided by the row sum, and the LSE of the rows.
 //
 // The partials come to LDS as whole tiles, kChunkRows rows of all of them at a time: scattered
@@ -48,18 +48,20 @@ struct BlockMlaDecodeCombine
     }
 
 #if defined(__gfx125__)
-    // Partial i of count is kM0 * i * step rows behind o and lse. The result is written to out_o
-    // and out_lse, which may be null. In place, that is to partial 0, it is stored at device scope
-    // for other workgroups to read. The partials were stored at device scope. num_rows: of the
-    // tile's, those that exist.
+    // Partial i of count is i * stride rows behind o and lse. The result is written to out_o and
+    // out_lse, which may be null. In place, that is to partial 0, it is stored at device scope for
+    // other workgroups to read. num_rows: of the tile's, those that exist. i_share of num_shares:
+    // the workgroup's part of the chunks, for workgroups that combine a tile together.
     template <bool kInPlace>
     CK_TILE_DEVICE void operator()(ODataType* o,
                                    LSEDataType* lse,
-                                   index_t step,
+                                   long_index_t stride,
                                    index_t count,
                                    index_t num_rows,
                                    ODataType* out_o,
                                    LSEDataType* out_lse,
+                                   index_t i_share,
+                                   index_t num_shares,
                                    index_t lane,
                                    void* smem,
                                    bool_constant<kInPlace>) const
@@ -71,7 +73,15 @@ struct BlockMlaDecodeCombine
         const MlaLdsBytes lds    = mla_to_lds(smem);
         const index_t i_wave     = get_warp_id();
         const index_t lane_row   = lane & (kChunkRows - 1);
-        const index_t num_chunks = integer_divide_ceil(num_rows, kChunkRows);
+        const index_t num_chunks = max(
+            integer_divide_ceil(integer_divide_ceil(num_rows, kChunkRows) - i_share, num_shares),
+            0);
+        // of the workgroup's chunks
+        const auto first_row = [&](index_t i_chunk) {
+            return (i_share + i_chunk * num_shares) * kChunkRows;
+        };
+        if(num_chunks == 0)
+            return;
 
         constexpr index_t kPartsPerWave = kRadix / kNumWaves;
         const auto issue_chunk          = [&](index_t i_chunk) {
@@ -80,8 +90,7 @@ struct BlockMlaDecodeCombine
                 const index_t part = i_wave * kPartsPerWave + i;
                 if(part < count)
                     mla_tdm_load<kBoxCols, kChunkRows, kDevice>(
-                        o + (static_cast<long_index_t>(part) * step * kM0 + i_chunk * kChunkRows) *
-                                kHdimV,
+                        o + (part * stride + first_row(i_chunk)) * kHdimV,
                         kHdimV,
                         kChunkRows,
                         kHdimV,
@@ -90,8 +99,7 @@ struct BlockMlaDecodeCombine
         };
         issue_chunk(0);
         if(i_wave == 0)
-            mla_tdm_load<kM0, kRadix, kDevice>(
-                lse, kM0, count, static_cast<long_index_t>(step) * kM0, lds + kLseOffset);
+            mla_tdm_load<kM0, kRadix, kDevice>(lse, kM0, count, stride, lds + kLseOffset);
 
         // blocks of a row's dims, so that the two halves of a wave read different banks
         const index_t i_block = (i_wave & 1) + (lane / kChunkRows) * 2 + (i_wave >> 1) * 4;
@@ -102,7 +110,7 @@ struct BlockMlaDecodeCombine
             if(i_chunk + 1 < num_chunks)
                 issue_chunk(i_chunk + 1);
 
-            const index_t row        = i_chunk * kChunkRows + lane_row;
+            const index_t row        = first_row(i_chunk) + lane_row;
             const MlaLdsBytes lse_at = lds + (kLseOffset + row * sizeof(LSEDataType));
             wait_valu();
             float lse_max = -numeric<float>::infinity();
@@ -173,10 +181,11 @@ struct BlockMlaDecodeCombine
                         result_lse, lse_res, out_lse_at, 0);
             };
             // see MlaDecodeKernelBase::StoreResult; a partial has room for the padding rows
-            if(kInPlace || (i_chunk + 1) * kChunkRows <= num_rows)
+            if(kInPlace || first_row(i_chunk) + kChunkRows <= num_rows)
                 store();
             else if(row < num_rows)
                 store();
+            wait_vmem_sources();
         }
         // a wave ahead of the others must not touch the LDS they read
         block_sync_lds();

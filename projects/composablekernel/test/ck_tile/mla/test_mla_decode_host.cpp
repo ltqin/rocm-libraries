@@ -157,7 +157,11 @@ TEST(MlaDecodePlan, SplitsFillTheDevice)
     expect_plan(make_args(8, 64, 1, 8192), 32, 16);
     expect_plan(make_args(8, 128, 1, 8192), 64, 16);
     expect_plan(make_args(64, 64, 1, 8192), 64, 4);
-    expect_plan(make_args(256, 128, 1, 8192), 64, 1);
+    // 128 rows a tile where a CU has much KV to go through
+    expect_plan(make_args(256, 128, 1, 8192), 128, 1);
+    expect_plan(make_args(128, 128, 1, 8192), 128, 2);
+    expect_plan(make_args(128, 128, 1, 4096), 64, 1);
+    expect_plan(make_args(32, 128, 1, 8192), 64, 4);
     // never more than there are
     expect_plan(make_args(128, 16, 1, 8192), 16, 2);
     expect_plan(make_args(128, 32, 1, 8192), 32, 2);

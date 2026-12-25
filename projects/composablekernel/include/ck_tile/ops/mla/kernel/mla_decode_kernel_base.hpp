@@ -6,6 +6,7 @@
 #include "ck_tile/core.hpp"
 #include "ck_tile/host/kernel_launch.hpp"
 #include "ck_tile/ops/fmha/block/block_fmha_splitkv_cluster_combine.hpp"
+#include "ck_tile/ops/mla/block/block_mla_decode_combine.hpp"
 
 namespace ck_tile {
 
@@ -29,6 +30,9 @@ struct MlaDecodeKernelBase
     using Combine =
         BlockFmhaSplitKVClusterCombine<float, ODataType, LSEDataType, kM0, kBlockSize, kHdimV / 8>;
     static_assert(Combine::kMaxHeadDim == kHdimV);
+    // the faster one where a workgroup has many rows to combine
+    using GroupCombine = BlockMlaDecodeCombine<ODataType, LSEDataType, kM0, kHdimV>;
+    static_assert(GroupCombine::GetSmemSize() <= Pipeline::GetSmemSize());
 
     // A partial O of the workspace is ODataType, a row in this many floats.
     static constexpr index_t kPartialRow = kHdimV * sizeof(ODataType) / sizeof(float);
@@ -67,6 +71,7 @@ struct MlaDecodeKernelBase
     // its own.
     CK_TILE_DEVICE static void LoadArguments(const Kargs& kargs)
     {
+        __builtin_amdgcn_s_setreg(1 | (24 << 6), 1);
         asm volatile("" ::"s"(kargs.num_splits),
                      "s"(kargs.nhead),
                      "s"(kargs.page_size),
@@ -169,7 +174,9 @@ struct MlaDecodeKernelBase
         ODataType* o_at[kGroups];
         index_t o_offs[kGroups]; // bytes from o
         index_t lse_offs[kGroups];
-        thread_buffer<ODataType, kDims> o_out[kGroups][kSteps];
+        // whole registers: the compiler leaves a large array of narrow elements in memory
+        using Bits = ext_vector_t<int32_t, kDims * sizeof(ODataType) / sizeof(int32_t)>;
+        Bits o_out[kGroups][kSteps];
         thread_buffer<LSEDataType, 1> lse_out[kGroups];
         index_t rows[kGroups];
         const auto o_res   = make_wave_buffer_resource(o);
@@ -185,9 +192,10 @@ struct MlaDecodeKernelBase
             // without a visible token the row sum is 0 and so is O
             const float rcp = part.row_sum > 0.f ? 1.f / part.row_sum : 0.f;
             static_for<0, kSteps, 1>{}([&](auto i) {
-                static_for<0, kDims, 1>{}([&](auto j) {
-                    o_out[g][i](j) = type_convert<ODataType>(part.o[i][index_t{j}] * rcp);
-                });
+                thread_buffer<ODataType, kDims> v;
+                static_for<0, kDims, 1>{}(
+                    [&](auto j) { v(j) = type_convert<ODataType>(part.o[i][index_t{j}] * rcp); });
+                o_out[g][i] = bit_cast<Bits>(v);
             });
             constexpr float kLn2    = static_cast<float>(1.0 / C_LOG2E);
             lse_out[g][number<0>{}] = part.row_sum > 0.f ? part.row_max * kLn2 + log(part.row_sum)
@@ -199,7 +207,7 @@ struct MlaDecodeKernelBase
                 if constexpr(kDeviceScope)
                     // the constant as a scalar offset: added to the address it takes a register
                     amd_buffer_store_impl<ODataType, kDims, amd_buffer_coherence_enum::DEVICE>(
-                        o_out[g][i],
+                        bit_cast<thread_buffer<ODataType, kDims>>(o_out[g][i]),
                         o_res,
                         o_offs[g],
                         i * 2 * kDims * static_cast<index_t>(sizeof(ODataType)));

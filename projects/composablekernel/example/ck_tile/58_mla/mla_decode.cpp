@@ -10,14 +10,20 @@ namespace {
 
 // GathersTokens: for page sizes that are no multiple of a wave's 16 tokens, down to 1
 template <ck_tile::index_t RowsPerTile, bool GathersTokens>
-using Pipeline = ck_tile::MlaDecodePipelineTdm<ck_tile::MlaDecodePipelineProblem<
+using Problem = ck_tile::MlaDecodePipelineProblem<
     ck_tile::bf16_t, // Q
     ck_tile::bf16_t, // KV
     ck_tile::bf16_t, // P
     ck_tile::bf16_t, // O
     float,           // LSE
     ck_tile::TileMlaDecodeShape<128, RowsPerTile, 64, kMlaHdimV, kMlaHdimQK>,
-    GathersTokens>>;
+    GathersTokens>;
+
+template <ck_tile::index_t RowsPerTile, bool GathersTokens>
+using Pipeline =
+    std::conditional_t<RowsPerTile == 128,
+                       ck_tile::MlaDecodePipelineTdmTall<Problem<RowsPerTile, GathersTokens>>,
+                       ck_tile::MlaDecodePipelineTdm<Problem<RowsPerTile, GathersTokens>>>;
 
 // A workgroup takes a CU's LDS, so a wave has all VGPRs of its SIMD.
 using Attr = ck_tile::kernel_attr_for<ck_tile::gfx125_t, ck_tile::kernel_attr_max_waves_per_eu<1>>;
@@ -37,7 +43,8 @@ auto visit_kernel(const mla_decode_args& a, const mla_decode_plan& plan, F f)
         {
         case 16: return visit_pipeline(Pipeline<16, kGathers>{});
         case 32: return visit_pipeline(Pipeline<32, kGathers>{});
-        default: return visit_pipeline(Pipeline<64, kGathers>{});
+        case 64: return visit_pipeline(Pipeline<64, kGathers>{});
+        default: return visit_pipeline(Pipeline<128, kGathers>{});
         }
     };
     if(a.page_size % Pipeline<16, false>::kBlockTokens == 0)
@@ -110,8 +117,9 @@ std::string mla_decode_unsupported_reason(const mla_decode_args& a)
         return "more than " + std::to_string(Pipeline<16, false>::kMaxHidden) +
                " query tokens per sequence";
     const auto plan = mla_decode_get_plan(a, mla_decode_get_limits());
-    if(plan.rows_per_tile != 16 && plan.rows_per_tile != 32 && plan.rows_per_tile != 64)
-        return "rows_per_tile is not 16, 32 or 64";
+    if(plan.rows_per_tile != 16 && plan.rows_per_tile != 32 && plan.rows_per_tile != 64 &&
+       plan.rows_per_tile != 128)
+        return "rows_per_tile is not 16, 32, 64 or 128";
     if(a.page_size < 1)
         return "empty pages";
     if(a.workspace_ptr == nullptr && mla_decode_get_workspace_size(a, mla_decode_get_limits()) > 0)
