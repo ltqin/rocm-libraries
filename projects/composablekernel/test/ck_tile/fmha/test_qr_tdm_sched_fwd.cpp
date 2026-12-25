@@ -1641,7 +1641,8 @@ std::string ExpectedKernel(const ForwardCase& c,
                            int batch)
 {
     const int value_dimension = c.dimension == 64 ? 64 : 128;
-    // Finite virtual sinks use the qr_tdm fallback; sched is specialized for null sink.
+    // These calls set sink_ptr but not traits.has_sink, which selects the qr_tdm fallback: the
+    // qr_tdm_sched instances with a sink logit need both.
     const bool use_scheduled = c.scheduled && !c.virtual_sink;
     // Group-mode D64 and D128 scheduled N128 take the M64 tile when the M128 grid leaves CUs idle,
     // or fills each CU once with at least 2048 query rows (excluding sliding windows unless D64 K

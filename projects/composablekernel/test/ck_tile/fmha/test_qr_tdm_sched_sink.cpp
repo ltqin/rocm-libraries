@@ -369,7 +369,7 @@ struct SinkCase
     const char* name;
     Config config;
 };
-const std::array<SinkCase, 8> kSinkCases{{
+const std::array<SinkCase, 10> kSinkCases{{
     {"DenseNoVirtual",
      Config{.sq       = 128,
             .sk       = 128,
@@ -402,6 +402,24 @@ const std::array<SinkCase, 8> kSinkCases{{
             .masked     = false,
             .has_sink   = false,
             .sink_logit = true}},
+    // several key tiles of every kN, the last one partial
+    {"DenseVirtualAcrossTiles",
+     Config{.sq         = 200,
+            .sk         = 1000,
+            .left       = -1,
+            .right      = -1,
+            .sink       = 0,
+            .masked     = false,
+            .has_sink   = false,
+            .sink_logit = true}},
+    {"CausalVirtualAcrossTiles",
+     Config{.sq           = 700,
+            .sk           = 1000,
+            .left         = -1,
+            .sink         = 0,
+            .has_sink     = false,
+            .bottom_right = true,
+            .sink_logit   = true}},
 }};
 class QrTdmSchedSink : public ck_tile::test::Gfx125FmhaTest,
                        public ::testing::WithParamInterface<std::tuple<int, bool>>
@@ -417,12 +435,13 @@ TEST_P(QrTdmSchedSink, DirectPaddedBatch)
     SCOPED_TRACE(kSinkCases[case_index].name);
     EXPECT_EQ(CheckSink(config), 0);
 }
-INSTANTIATE_TEST_SUITE_P(VirtualAndRealPrefix,
-                         QrTdmSchedSink,
-                         ::testing::Combine(::testing::Range(0, 8), ::testing::Bool()),
-                         [](const ::testing::TestParamInfo<QrTdmSchedSink::ParamType>& case_info) {
-                             const auto index = std::get<0>(case_info.param);
-                             const auto lse   = std::get<1>(case_info.param);
-                             return std::string{kSinkCases[index].name} + (lse ? "Lse" : "NoLse");
-                         });
+INSTANTIATE_TEST_SUITE_P(
+    VirtualAndRealPrefix,
+    QrTdmSchedSink,
+    ::testing::Combine(::testing::Range(0, static_cast<int>(kSinkCases.size())), ::testing::Bool()),
+    [](const ::testing::TestParamInfo<QrTdmSchedSink::ParamType>& case_info) {
+        const auto index = std::get<0>(case_info.param);
+        const auto lse   = std::get<1>(case_info.param);
+        return std::string{kSinkCases[index].name} + (lse ? "Lse" : "NoLse");
+    });
 } // namespace

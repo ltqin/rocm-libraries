@@ -4989,8 +4989,8 @@ class TestQrTdmSchedTileDispatchAndSpanBounds(unittest.TestCase):
                 self.assertEqual(tile.F_bm0, expected[0])
                 if expected[1] is not None:
                     self.assertEqual(tile.F_bn0, expected[1])
-                # Length pointers that were not measured keep M128.
-                for pointer in ("has_sq_ptr", "has_sk_ptr"):
+                # Launches with per-sequence lengths were not measured and keep M128.
+                for pointer in ("has_cu_sq", "has_cu_sk"):
                     selected = dispatch.run(**args, **{pointer: 1})[0]
                     self.assertEqual(tile_of[selected].F_bm0, 128, pointer)
 
