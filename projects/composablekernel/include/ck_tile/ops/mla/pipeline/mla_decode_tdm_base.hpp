@@ -161,10 +161,16 @@ struct MlaDecodeTdmBase
     // four WMMAs, which covers the latency with fewer operands in registers.
     static constexpr index_t kReadAhead = kM0 == 64 ? 4 : 6;
 
-    // The operands in flight of a run of kSteps WMMAs, read by load(i). Read issues one of the
-    // first kReadAhead reads, which can be done while another run ends; Run calls use(i, operand)
-    // in order and keeps the reads ahead. The barriers hold the compiler to that order: it would
-    // put every read next to its WMMA.
+    // The operands in flight of a run of kSteps steps, a step being the kUses WMMAs that take the
+    // same operand, read by load(i). Read issues one of the first kReadAhead reads, which can be
+    // done while another run ends; Run calls use(i, g, operand) for WMMA g of step i and keeps the
+    // reads ahead. The barriers hold the compiler to that order: it would put every read next to
+    // its WMMA.
+    //
+    // The reads of a step, and those of another run in between(i), are issued ahead of its last
+    // WMMA. The registers they can get were last used by the step before, which wait_valu makes
+    // sure is done with them; by then it is, or nearly. Other registers use must read for the last
+    // time in the last WMMA, or in the last step of kPhase, where the wait is for all WMMAs.
     struct ReadAhead
     {
         Operand v[kReadAhead];
@@ -178,19 +184,36 @@ struct MlaDecodeTdmBase
         template <typename Load>
         CK_TILE_DEVICE void Begin(Load load)
         {
+            wait_valu();
             static_for<0, kReadAhead, 1>{}([&](auto i) { v[i] = load(i); });
             __builtin_amdgcn_sched_barrier(0);
         }
-        template <index_t kSteps, typename Load, typename Use>
-        CK_TILE_DEVICE void Run(Load load, Use use)
+        template <index_t kSteps,
+                  index_t kPhase,
+                  index_t kUses,
+                  typename Load,
+                  typename Use,
+                  typename Between>
+        CK_TILE_DEVICE void Run(Load load, Use use, Between between)
         {
-            static_assert(kSteps >= kReadAhead);
+            static_assert(kSteps >= kReadAhead && kSteps % kPhase == 0);
+            constexpr index_t kFirst = kUses - 1;
+            Operand last             = v[0];
             static_for<0, kSteps, 1>{}([&](auto i) {
                 const Operand operand = v[i % kReadAhead];
+                static_for<0, kFirst, 1>{}([&](auto g) { use(i, g, operand); });
+                // A step of few WMMAs is too short: the operand before is kept from the reads.
+                constexpr bool kKeepsLast = kUses <= 2 && i > 0;
+                constexpr index_t kBehind = kKeepsLast ? kUses + kFirst : kFirst;
+                wait_valu<(i + 1) % kPhase == 0 ? 0 : kBehind>();
                 if constexpr(i + kReadAhead < kSteps)
                     v[i % kReadAhead] = load(number<i + kReadAhead>{});
+                between(i);
                 __builtin_amdgcn_sched_barrier(0);
-                use(i, operand);
+                if constexpr(kKeepsLast)
+                    asm volatile("" ::"v"(last));
+                last = operand;
+                static_for<kFirst, kUses, 1>{}([&](auto g) { use(i, g, operand); });
             });
         }
     };

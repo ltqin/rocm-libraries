@@ -16,6 +16,9 @@ target_include_directories(${MLA_DECODE_INSTANCES} PUBLIC ${CMAKE_CURRENT_LIST_D
 # exp2 is a single instruction with denormals flushed; 5: the hardware bf16 conversion
 target_compile_options(${MLA_DECODE_INSTANCES} PRIVATE
   -Wno-float-equal -fgpu-flush-denormals-to-zero -DCK_TILE_FLOAT_TO_BFLOAT16_DEFAULT=5)
+# Without it an LDS read waits until all WMMAs issued before it are done.
+target_compile_options(${MLA_DECODE_INSTANCES} PRIVATE
+  "SHELL:-mllvm -amdgpu-expert-scheduling-mode")
 
 option(MLA_RESOURCE_USAGE "emit kernel-resource-usage remarks for the MLA instances" OFF)
 if(MLA_RESOURCE_USAGE)

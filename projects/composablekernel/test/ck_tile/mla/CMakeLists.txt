@@ -10,7 +10,28 @@ if(GPU_TARGETS MATCHES "gfx125")
   target_link_libraries(test_ck_tile_mla_decode PRIVATE tile_mla_decode_instances)
   ck_tile_restrict_archs(test_ck_tile_mla_decode "^gfx125")
 
+  # The kernels once more, with their assembly kept: a wait that the expert scheduling mode needs
+  # and the compiler leaves out makes the results wrong too seldom for the tests above to rely on.
+  get_target_property(MLA_KERNEL_SOURCE_DIR tile_mla_decode_instances SOURCE_DIR)
+  set(MLA_KERNEL_SOURCE ${MLA_KERNEL_SOURCE_DIR}/mla_decode.cpp)
+  add_library(tile_mla_decode_assembly OBJECT EXCLUDE_FROM_ALL ${MLA_KERNEL_SOURCE})
+  set_source_files_properties(${MLA_KERNEL_SOURCE} PROPERTIES LANGUAGE HIP)
+  target_include_directories(tile_mla_decode_assembly PRIVATE ${MLA_KERNEL_SOURCE_DIR})
+  get_target_property(MLA_KERNEL_ARCHS tile_mla_decode_instances HIP_ARCHITECTURES)
+  get_target_property(MLA_KERNEL_OPTIONS tile_mla_decode_instances COMPILE_OPTIONS)
+  set_target_properties(tile_mla_decode_assembly PROPERTIES
+    HIP_ARCHITECTURES "${MLA_KERNEL_ARCHS}"
+    COMPILE_OPTIONS "${MLA_KERNEL_OPTIONS};-save-temps=obj")
+  # preprocessed on its own, the source shows casts that macros of the HIP headers make
+  target_compile_options(tile_mla_decode_assembly PRIVATE -Wno-old-style-cast)
+
+  find_package(Python3 COMPONENTS Interpreter REQUIRED)
+  add_test(NAME test_ck_tile_mla_expert_mode_waits
+           COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_LIST_DIR}/check_expert_mode_waits.py
+                   --min-kernels 12 ${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/tile_mla_decode_assembly.dir)
+
   add_custom_target(ck_tile_mla_tests DEPENDS
     test_ck_tile_mla_decode_host
-    test_ck_tile_mla_decode)
+    test_ck_tile_mla_decode
+    tile_mla_decode_assembly)
 endif()

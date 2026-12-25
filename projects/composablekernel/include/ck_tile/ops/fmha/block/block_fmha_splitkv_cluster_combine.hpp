@@ -264,7 +264,7 @@ struct BlockFmhaSplitKVClusterCombine
                                      i_d * sizeof(FinalODataType);
                     });
                 });
-                __builtin_amdgcn_sched_barrier(0);
+                wait_valu();
                 static_for<0, kBatch, 1>{}([&](auto j) {
                     static_for<0, kParts, 1>{}([&](auto s) {
                         if constexpr(kDeviceScope)
@@ -365,6 +365,7 @@ struct BlockFmhaSplitKVClusterCombine
             }
         };
         combine_rows();
+        wait_vmem_sources();
 
         if constexpr(kKeepsLse)
         {

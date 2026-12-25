@@ -104,7 +104,8 @@ struct BlockMlaDecodeCombine
 
             const index_t row        = i_chunk * kChunkRows + lane_row;
             const MlaLdsBytes lse_at = lds + (kLseOffset + row * sizeof(LSEDataType));
-            float lse_max            = -numeric<float>::infinity();
+            wait_valu();
+            float lse_max = -numeric<float>::infinity();
             static_for<0, kRadix, 1>{}([&](auto s) {
                 lse_max = max(lse_max, LoadLse(lse_at, min(index_t{s}, count - 1)));
             });
@@ -125,6 +126,7 @@ struct BlockMlaDecodeCombine
             } next;
             const auto load = [&](index_t i_part) {
                 const MlaLdsBytes at = from + i_part * kPartBytes;
+                wait_valu();
                 static_for<0, kLoads, 1>{}([&](auto i) {
                     next.v[i] = mla_load_lds<ext_vector_t<int32_t, 4>>(at + i * 16);
                 });

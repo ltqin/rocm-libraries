@@ -1717,6 +1717,33 @@ CK_TILE_DEVICE void block_sync_lds()
     }
 }
 
+// Until at most kInFlight vector ALU instructions are unfinished, WMMAs included.
+//
+// For kernels built in the expert scheduling mode (-mllvm -amdgpu-expert-scheduling-mode), where
+// the hardware does not keep a load from writing a register that an earlier vector ALU instruction
+// has yet to read. Clang before 24 does not insert that wait: such a kernel has to call this ahead
+// of its LDS and memory loads, or gets wrong results now and then.
+template <index_t kInFlight = 0>
+CK_TILE_DEVICE void wait_valu()
+{
+#if defined(__gfx125__) && defined(__HIP_DEVICE_COMPILE__)
+    static_assert(0 <= kInFlight && kInFlight < 16);
+    __builtin_amdgcn_sched_barrier(0);
+    asm volatile("s_wait_alu depctr_va_vdst(%0)" ::"n"(kInFlight) : "memory");
+    __builtin_amdgcn_sched_barrier(0);
+#endif
+}
+
+// Until the LDS and memory instructions issued so far have read their registers. For the same
+// kernels as wait_valu, behind stores whose registers are written soon: clang before 24 can drop
+// the wait it needs there.
+CK_TILE_DEVICE void wait_vmem_sources()
+{
+#if defined(__gfx125__) && defined(__HIP_DEVICE_COMPILE__)
+    asm volatile("s_wait_alu depctr_vm_vsrc(0)" ::: "memory");
+#endif
+}
+
 // gfx1250: pushes the LDS writes that are still queued to the LDS banks, those of every wave
 // that shares the LDS (ended ones too), so the wave that issues a copy can flush for all of them.
 // s_wait_dscnt 0 can return while a DS store still waits in the write queue, and a tensor or

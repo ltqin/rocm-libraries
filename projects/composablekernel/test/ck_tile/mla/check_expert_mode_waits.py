@@ -1,0 +1,272 @@
+#!/usr/bin/env python3
+# Copyright (c) Advanced Micro Devices, Inc., or its affiliates.
+# SPDX-License-Identifier: MIT
+
+"""Finds register hazards that a kernel built in the expert scheduling mode leaves open.
+
+With -mllvm -amdgpu-expert-scheduling-mode the hardware does not check some register dependencies
+between vector ALU (VALU) and memory (VMEM: LDS, buffer, global, scratch) instructions, and code has
+to wait with s_wait_alu. A wait that is missing gives wrong results only now and then, so this
+looks for them in the assembly, along all paths of every kernel:
+
+  VALU writes a register, VMEM reads or writes it       needs va_vdst
+  VALU reads a register, VMEM writes it                 needs va_vdst
+  VMEM reads a register, VALU or VMEM writes it         needs vm_vsrc
+
+usage: check_expert_mode_waits.py [--min-kernels N] kernel.s | directory
+A directory is searched for the gfx125x assembly that -save-temps leaves.
+The exit status is 1 if there are hazards, or fewer than N kernels in the mode.
+"""
+
+import argparse
+import pathlib
+import re
+import sys
+
+# v7, v7.l or v[4:7]; with 1024 registers the comment behind holds the real number
+REGISTER = re.compile(
+    r"(?<!\w)v(?:(\d+)(?:\.[lh])?|\[(\d+):(\d+)\])"
+    r"(?:\s*/\*v(?:(\d+)|\[(\d+):(\d+)\])\*/)?"
+)
+VMEM = re.compile(r"(ds|global|flat|scratch|buffer)_")
+FAR = 1 << 20  # a distance past any wait count
+
+
+def registers(text):
+    found = set()
+    for m in REGISTER.finditer(text):
+        one, low, high = m.group(4) or m.group(1), m.group(5), m.group(6)
+        if m.group(4) is None and m.group(5) is None:
+            low, high = m.group(2), m.group(3)
+        elif m.group(5) is not None:
+            one = None
+        if one is not None and low is None:
+            found.add(int(one))
+        else:
+            found.update(range(int(low), int(high) + 1))
+    return found
+
+
+def operands(text):
+    parts, depth, part = [], 0, ""
+    for c in text:
+        depth += (c == "[") - (c == "]")
+        if c == "," and depth == 0:
+            parts.append(part)
+            part = ""
+        else:
+            part += c
+    return parts + [part]
+
+
+def decode(text):
+    """(kind, written registers, read registers); kind is VALU, a VMEM counter or None."""
+    op, _, rest = text.partition(" ")
+    if op.startswith("v_"):
+        writes, reads = set(), set()
+        for half in rest.split("::"):
+            half = half.strip()
+            if half.startswith("v_"):  # the second half of a dual instruction
+                half = half.partition(" ")[2]
+            args = operands(half)
+            if op.startswith("v_cmpx"):
+                reads |= registers(half)
+                continue
+            writes |= registers(args[0])
+            reads |= registers(",".join(args[1:]))
+            if op.startswith("v_swap"):
+                writes |= registers(args[1])
+        return "valu", writes, reads
+    if VMEM.match(op):
+        args = operands(rest)
+        returns = "_load" in op or "_rtn" in op or "TH_ATOMIC_RETURN" in rest
+        if op.startswith("ds_"):
+            kind = "ds"
+        else:
+            kind = "store" if "_store" in op or not returns else "load"
+        if returns:
+            return kind, registers(args[0]), registers(",".join(args[1:]))
+        return kind, set(), registers(rest)
+    return None, set(), set()
+
+
+class State:
+    """Per register the instructions since it was last written or read by a VALU instruction, and
+    read by a VMEM one."""
+
+    def __init__(self, valu_writes=(), valu_reads=(), vmem_reads=()):
+        self.valu_writes = dict(valu_writes)
+        self.valu_reads = dict(valu_reads)
+        self.vmem_reads = dict(vmem_reads)
+
+    def copy(self):
+        return State(self.valu_writes, self.valu_reads, self.vmem_reads)
+
+    def merge(self, other):
+        """Keeps the nearest instruction of either path; true if that changed anything."""
+        changed = False
+        for name in ("valu_writes", "valu_reads", "vmem_reads"):
+            mine = getattr(self, name)
+            for key, value in getattr(other, name).items():
+                if key not in mine or value[0] < mine[key][0]:
+                    mine[key] = value
+                    changed = True
+        return changed
+
+    def wait(self, text):
+        m = re.search(r"depctr_va_vdst\((\d+)\)", text)
+        if m:
+            for table in (self.valu_writes, self.valu_reads):
+                drop(table, lambda key, value: value[0] >= int(m.group(1)))
+        m = re.search(r"depctr_vm_vsrc\((\d+)\)", text)
+        if m:
+            drop(self.vmem_reads, lambda key, value: value[1] >= int(m.group(1)))
+        # a finished instruction has read its registers
+        m = re.match(r"s_wait_(\w+)cnt(_dscnt)?\s+(\w+)", text)
+        if m and m.group(1) in ("load", "store", "ds"):
+            count = int(m.group(3), 0)
+            limits = {m.group(1): count >> 8 if m.group(2) else count}
+            if m.group(2):
+                limits["ds"] = count & 0x3F
+            for kind, limit in limits.items():
+                drop(self.vmem_reads, lambda key, value: key[1] == kind and value[0] >= limit)
+
+    def step(self, line, text, report):
+        if text.startswith("s_wait"):
+            self.wait(text)
+            return
+        kind, writes, reads = decode(text)
+        if kind is None:
+            return
+        if kind == "valu":
+            self.check(self.vmem_reads, {(r, k) for r in writes for k in ("ds", "load", "store")},
+                       "vm_vsrc", line, report)
+            for table in (self.valu_writes, self.valu_reads):
+                for key, value in table.items():
+                    table[key] = (min(value[0] + 1, FAR), value[1])
+            for r in writes:
+                self.valu_reads.pop(r, None)
+                self.valu_writes[r] = (0, line)
+            for r in reads:
+                self.valu_reads[r] = (0, line)
+        else:
+            self.check(self.valu_writes, writes | reads, "va_vdst", line, report)
+            self.check(self.valu_reads, writes, "va_vdst", line, report)
+            self.check(self.vmem_reads, {(r, k) for r in writes for k in ("ds", "load", "store")},
+                       "vm_vsrc", line, report)
+            for key, value in self.vmem_reads.items():
+                self.vmem_reads[key] = (
+                    min(value[0] + (key[1] == kind), FAR), min(value[1] + 1, FAR), value[2])
+            for r in writes:
+                self.valu_writes.pop(r, None)
+                self.valu_reads.pop(r, None)
+            for r in reads:
+                self.vmem_reads[(r, kind)] = (0, 0, line)
+        for r in writes:
+            for k in ("ds", "load", "store"):
+                if kind == "valu" or r not in reads:
+                    self.vmem_reads.pop((r, k), None)
+
+    @staticmethod
+    def check(table, keys, field, line, report):
+        if report is not None:
+            for key in keys:
+                if key in table:
+                    report.add((table[key][-1], line, field))
+
+
+def drop(table, done):
+    for key in [k for k, v in table.items() if done(k, v)]:
+        del table[key]
+
+
+def find_hazards(body):
+    """body: (line number, text) of a kernel. Returns {(first line, second line, field)}."""
+    code, labels = [], {}
+    for line, raw in body:
+        m = re.match(r"(\.LBB\w+):", raw)
+        if m:
+            labels[m.group(1)] = len(code)
+            continue
+        text = re.sub(r"(?<!/)\s;.*$", "", " " + raw).strip()
+        if text and text[0] not in ".;#" and not text.endswith(":"):
+            code.append((line, " ".join(text.split())))
+    starts = {0} | set(labels.values())
+    starts |= {i + 1 for i, (_, t) in enumerate(code) if re.match(r"s_c?branch|s_endpgm", t)}
+    starts = sorted(s for s in starts if s < len(code))
+    ends = dict(zip(starts, starts[1:] + [len(code)]))
+
+    def successors(start):
+        last = code[ends[start] - 1][1]
+        if last.startswith("s_endpgm"):
+            return
+        m = re.match(r"s_c?branch\w*\s+(\.LBB\w+)", last)
+        if m and labels[m.group(1)] < len(code):
+            yield labels[m.group(1)]
+        if not last.startswith("s_branch") and ends[start] < len(code):
+            yield ends[start]
+
+    entry, work = {0: State()}, [0]
+    while work:
+        start = work.pop(0)
+        state = entry[start].copy()
+        for line, text in code[start : ends[start]]:
+            state.step(line, text, None)
+        for s in successors(start):
+            if s not in entry:
+                entry[s] = state.copy()
+            elif not entry[s].merge(state):
+                continue
+            if s not in work:
+                work.append(s)
+    hazards = set()
+    for start, state in entry.items():
+        state = state.copy()
+        for line, text in code[start : ends[start]]:
+            state.step(line, text, hazards)
+    return hazards
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.partition("\n")[0])
+    parser.add_argument("--min-kernels", type=int, default=1)
+    parser.add_argument("assembly")
+    args = parser.parse_args()
+
+    path = pathlib.Path(args.assembly)
+    if path.is_dir():
+        found = sorted(path.rglob("*gfx125*.s"))
+        if len(found) != 1:
+            print(f"{len(found)} gfx125x assembly files in {path}, not one")
+            return 1
+        path = found[0]
+    lines = path.read_text(encoding="utf-8").split("\n")
+    functions, body = [], None
+    for number, line in enumerate(lines, 1):
+        m = re.match(r"(_Z\w+):", line)
+        if m:
+            body = []
+            functions.append((m.group(1), body))
+        elif line.startswith(".Lfunc_end"):
+            body = None
+        elif body is not None:
+            body.append((number, line))
+
+    checked, failed = 0, 0
+    for name, body in functions:
+        text = "\n".join(line for _, line in body)
+        # the kernels switch the mode on themselves
+        if "s_endpgm" not in text or "SCHED_MODE" not in text:
+            continue
+        checked += 1
+        for first, second, field in sorted(find_hazards(body), key=lambda h: h[1])[:10]:
+            failed += 1
+            print(f"{name[:80]}: no {field} wait between")
+            print(f"  {first}: {lines[first - 1].strip()}")
+            print(f"  {second}: {lines[second - 1].strip()}")
+    print(f"{checked} kernels in the expert scheduling mode, {failed} hazards")
+    return 1 if failed or checked < args.min_kernels else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

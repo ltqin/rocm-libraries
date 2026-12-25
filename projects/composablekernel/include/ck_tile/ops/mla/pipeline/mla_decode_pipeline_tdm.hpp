@@ -150,6 +150,7 @@ struct MlaDecodePipelineTdm : MlaDecodeTdmBase<Problem_>
         float row_max[kGroups];
         float row_sum[kGroups];
         index_t seen_end[kGroups]; // the tokens a row sees end here
+        wait_valu();
         static_for<0, kGroups, 1>{}([&](auto g) {
             const LdsBytes q_base = Base::KBase(q_lds + g * kBlockBytes, lane);
             static_for<0, kKSteps, 1>{}([&](auto i) { q[g][i] = Base::LoadK(q_base, i); });
@@ -196,13 +197,16 @@ struct MlaDecodePipelineTdm : MlaDecodeTdmBase<Problem_>
             if constexpr(kHasQK)
             {
                 static_for<0, kGroups, 1>{}([&](auto g) { s[g] = Result{0.f}; });
-                k.template Run<kKSteps>(k_loader(i_tile), [&](auto i, const Operand& operand) {
-                    constexpr index_t j = i - (kKSteps - kAhead);
-                    if constexpr(kHasPV && j >= 0)
-                        v.Read(number<j>{}, load_v);
-                    static_for<0, kGroups, 1>{}(
-                        [&](auto g) { s[g] = Base::Wmma::wmma_intrinsic(operand, q[g][i], s[g]); });
-                });
+                k.template Run<kKSteps, kKSteps, kGroups>(
+                    k_loader(i_tile),
+                    [&](auto i, auto g, const Operand& operand) {
+                        s[g] = Base::Wmma::wmma_intrinsic(operand, q[g][i], s[g]);
+                    },
+                    [&](auto i) {
+                        constexpr index_t j = i - (kKSteps - kAhead);
+                        if constexpr(kHasPV && j >= 0)
+                            v.Read(number<j>{}, load_v);
+                    });
 
                 if constexpr(!kSteady)
                 {
@@ -235,6 +239,7 @@ struct MlaDecodePipelineTdm : MlaDecodeTdmBase<Problem_>
                     });
                 });
             };
+            wait_valu();
             if constexpr(kHasPV)
                 load_p(number<0>{});
 
@@ -249,6 +254,8 @@ struct MlaDecodePipelineTdm : MlaDecodeTdmBase<Problem_>
                     });
                 });
             }
+
+            __builtin_amdgcn_sched_barrier(0);
 
             // the flush waits for the reads above, whose results are the next thing needed
             if constexpr(kSteady)
@@ -294,30 +301,37 @@ struct MlaDecodePipelineTdm : MlaDecodeTdmBase<Problem_>
             if constexpr(kHasPV)
             {
                 const auto load_k = k_loader(i_tile + 1);
-                v.template Run<2 * kSteps>(load_v, [&](auto i, const Operand& operand) {
-                    constexpr index_t d = i % kSteps;
-                    constexpr index_t j = i - (2 * kSteps - kAhead);
-                    // a steady round has just issued the tile behind that one
-                    if constexpr(kHasQK && j == 0)
-                    {
-                        if constexpr(kSteady)
-                            Base::template WaitTransfers<Base::kTransfersPerBlock>();
-                        else
-                            wait_tile(i_tile + 1);
-                    }
-                    if constexpr(kHasQK && j >= 0)
-                        k.Read(number<j>{}, load_k);
-
-                    static_for<0, kGroups, 1>{}([&](auto g) {
+                v.template Run<2 * kSteps, kSteps, kGroups>(
+                    load_v,
+                    [&](auto i, auto g, const Operand& operand) {
+                        constexpr index_t d = i % kSteps;
                         const Operand p     = Base::Join(p_old[g][0], p_old[g][1]);
                         o[g][d]             = Base::Wmma::wmma_intrinsic(operand, p, o[g][d]);
-                        constexpr index_t c = i * kGroups + g;
-                        if constexpr(kHasQK && c < kScores)
-                            softmax(number<c>{});
+
+                        // at the last WMMA of a step, see ReadAhead
+                        if constexpr(kHasQK && g == kGroups - 1)
+                            static_for<i * kScores / (2 * kSteps),
+                                       (i + 1) * kScores / (2 * kSteps),
+                                       1>{}(softmax);
+                        if constexpr(i == kSteps - 1 && g == kGroups - 1)
+                        {
+                            wait_valu();
+                            load_p(number<1>{});
+                        }
+                    },
+                    [&](auto i) {
+                        constexpr index_t j = i - (2 * kSteps - kAhead);
+                        // a steady round has just issued the tile behind that one
+                        if constexpr(kHasQK && j == 0)
+                        {
+                            if constexpr(kSteady)
+                                Base::template WaitTransfers<Base::kTransfersPerBlock>();
+                            else
+                                wait_tile(i_tile + 1);
+                        }
+                        if constexpr(kHasQK && j >= 0)
+                            k.Read(number<j>{}, load_k);
                     });
-                    if constexpr(i == kSteps - 1)
-                        load_p(number<1>{});
-                });
             }
             else
             {
@@ -370,6 +384,7 @@ struct MlaDecodePipelineTdm : MlaDecodeTdmBase<Problem_>
         block_sync_lds();
 
         BlockResult r;
+        wait_valu();
         static_for<0, kGroups, 1>{}([&](auto g) {
             static_for<0, kSteps, 1>{}([&](auto d) { r.group[g].o[d] = o[g][d]; });
             r.group[g].row_max = row_max[g];

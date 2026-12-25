@@ -227,6 +227,7 @@ struct MlaDecodeKernelBase
         store(store_o);
         if(lse != nullptr && BlockResult::StoresLse())
             store(store_lse);
+        wait_vmem_sources();
     }
 #endif
 };
