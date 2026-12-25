@@ -1,8 +1,8 @@
 // Copyright (c) Advanced Micro Devices, Inc., or its affiliates.
 // SPDX-License-Identifier: MIT
 // Direct scheduled-kernel regression tests with an independent FP32 oracle.
-// Sequence-padded batch specializations exercise the sink mechanism; generated
-// dispatcher selection and unpadded D192 batch variants need separate coverage.
+// Padding traits match the generated batch instances of each head dim. Dispatcher
+// selection is covered separately by the fwd tests.
 #include "fmha_test_common.hpp"
 #include "fmha_reference.hpp"
 #include <algorithm>
@@ -104,20 +104,24 @@ bool Valid(const Config& c, int q, int k)
 template <bool Mask, bool HasSink, bool Lse>
 void Launch(const Config& c, fmha_fwd_args args)
 {
-    using Base   = typename ck_tile::test::Model<kD, false, Mask, Lse, Data, kN, kDv, kM>::Problem;
-    using Traits = ck_tile::TileFmhaTraits<true,
-                                           true,
-                                           true,
-                                           true,
-                                           false,
-                                           ck_tile::BlockAttentionBiasEnum::NO_BIAS,
-                                           false,
-                                           Lse,
-                                           false,
-                                           ck_tile::BlockAttentionQuantScaleEnum::NO_SCALE,
-                                           -1,
-                                           false,
-                                           HasSink>;
+    using Base = typename ck_tile::test::Model<kD, false, Mask, Lse, Data, kN, kDv, kM>::Problem;
+    // The padding of the generated batch-mode instances: D192 and D256 do not pad the sequences,
+    // which partial tiles do not need, and D64 and D256 do not pad the head dims.
+    constexpr bool kPadSeqLen  = kD == 64 || kD == 128;
+    constexpr bool kPadHeadDim = kD == 128 || kD == 192;
+    using Traits               = ck_tile::TileFmhaTraits<kPadSeqLen,
+                                                         kPadSeqLen,
+                                                         kPadHeadDim,
+                                                         kPadHeadDim,
+                                                         false,
+                                                         ck_tile::BlockAttentionBiasEnum::NO_BIAS,
+                                                         false,
+                                                         Lse,
+                                                         false,
+                                                         ck_tile::BlockAttentionQuantScaleEnum::NO_SCALE,
+                                                         -1,
+                                                         false,
+                                                         HasSink>;
     using Problem =
         ck_tile::BlockFmhaPipelineProblem<Data,
                                           Data,
@@ -242,7 +246,9 @@ int CheckSink(const Config& c)
     auto v = make_input(c.hk, c.sk, kDv, 2);
     std::vector<Data> o(static_cast<std::size_t>(c.b) * c.h * c.sq * kDv,
                         ck_tile::type_convert<Data>(std::numeric_limits<float>::quiet_NaN()));
-    std::vector<float> lse(static_cast<std::size_t>(c.b) * c.h * c.sq,
+    // A gap of one query tile after the rows of every head: a partial last tile must not write it.
+    const int lse_stride = c.sq + kM;
+    std::vector<float> lse(static_cast<std::size_t>(c.b) * c.h * lse_stride,
                            std::numeric_limits<float>::quiet_NaN());
     std::vector<float> sinks{-0.7f, 0.3f, 3.2f, 5.1f};
     Buffer<Data> qb(q.size()), kb(k.size()), vb(v.size()), ob(o.size());
@@ -281,8 +287,8 @@ int CheckSink(const Config& c)
     args.batch_stride_k    = c.hk * c.sk * kD;
     args.batch_stride_v    = c.hk * c.sk * kDv;
     args.batch_stride_o    = c.h * c.sq * kDv;
-    args.nhead_stride_lse  = c.sq;
-    args.batch_stride_lse  = c.h * c.sq;
+    args.nhead_stride_lse  = lse_stride;
+    args.batch_stride_lse  = c.h * lse_stride;
     args.window_size_left  = c.left;
     args.window_size_right = c.right;
     args.sink_size         = c.sink;
@@ -297,7 +303,14 @@ int CheckSink(const Config& c)
         SelectLse<true, false>(c, args);
     ob.Download(o);
     if(c.lse)
+    {
         lb.Download(lse);
+        std::size_t gap_writes = 0;
+        for(int row = 0; row < c.b * c.h; ++row)
+            for(int s = c.sq; s < lse_stride; ++s)
+                gap_writes += !std::isnan(lse[static_cast<std::size_t>(row) * lse_stride + s]);
+        EXPECT_EQ(gap_writes, 0u) << "LSE rows past seqlen_q were written";
+    }
     namespace reference = ck_tile::test::reference;
     auto decode         = [](const std::vector<Data>& input) {
         std::vector<float> output(input.size());
@@ -341,8 +354,8 @@ int CheckSink(const Config& c)
         if(c.lse)
             output.lse = reference::FloatView{lse.data(),
                                               lse.size(),
-                                              static_cast<std::size_t>(batch) * c.h * c.sq,
-                                              static_cast<std::size_t>(c.sq),
+                                              static_cast<std::size_t>(batch) * c.h * lse_stride,
+                                              static_cast<std::size_t>(lse_stride),
                                               1,
                                               1};
         outputs.push_back(output);
