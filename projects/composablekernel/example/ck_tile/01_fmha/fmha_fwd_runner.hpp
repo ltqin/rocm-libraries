@@ -240,7 +240,11 @@ inline int sched_prefill_num_splits(
     int num_splits = 1;
     while(2 * num_splits <= limit)
         num_splits *= 2;
-    return num_splits < kMinSplits ? 1 : num_splits;
+    if(kMinSplits <= num_splits)
+        return num_splits;
+    // up to one query tile per CU, long keys pay for more than two workgroups per CU
+    const int min_keys = num_blocks < num_cus ? 4096 : 8192;
+    return num_blocks <= num_cus && min_keys <= num_keys ? kMinSplits : 1;
 }
 
 template <typename SMPLComputeDataType>
