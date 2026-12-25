@@ -5392,17 +5392,29 @@ class TestQrTdmSchedTileDispatchAndSpanBounds(unittest.TestCase):
             selected(**shapes[2], nhead_k=8, max_seqlen_q=256)[2], (256, 128)
         )
         # D128 group calls with many short sequences: qr_tdm_pingpong when the last M128 tile
-        # is at most half full and the average K is below 1.5 Q. Without a sink, qr_tdm_sched.
-        for q, k, batch, tag in (
-            (129, 129, 64, "qr_tdm_pingpong"),
-            (192, 287, 64, "qr_tdm_pingpong"),
-            (320, 320, 64, "qr_tdm_pingpong"),
-            (192, 288, 64, "qr_tdm_sched"),
-            (128, 128, 64, "qr_tdm_sched"),
-            (193, 193, 64, "qr_tdm_sched"),
-            (256, 256, 64, "qr_tdm_sched"),
-            (385, 385, 64, "qr_tdm_sched"),
-            (129, 129, 63, "qr_tdm_sched"),
+        # is at most half full and the average K is below 1.5 Q or the window is narrow.
+        # Without a sink, qr_tdm_sched.
+        dense = dict(mask=0, window_size_left=0, window_size_right=0)
+        causal = dict(mask=2, window_size_left=-1, window_size_right=0)
+
+        def window(left):
+            return dict(mask=2, window_size_left=left, window_size_right=0)
+
+        for q, k, batch, mask, tag in (
+            (129, 129, 64, dense, "qr_tdm_pingpong"),
+            (192, 287, 64, dense, "qr_tdm_pingpong"),
+            (320, 320, 64, dense, "qr_tdm_pingpong"),
+            (192, 288, 64, dense, "qr_tdm_sched"),
+            (128, 128, 64, dense, "qr_tdm_sched"),
+            (193, 193, 64, dense, "qr_tdm_sched"),
+            (256, 256, 64, dense, "qr_tdm_sched"),
+            (385, 385, 64, dense, "qr_tdm_sched"),
+            (129, 129, 63, dense, "qr_tdm_sched"),
+            (311, 4096, 64, window(127), "qr_tdm_pingpong"),
+            (311, 4096, 64, window(256), "qr_tdm_pingpong"),
+            (311, 4096, 64, window(257), "qr_tdm_sched"),
+            (311, 4096, 64, causal, "qr_tdm_sched"),
+            (200, 4096, 64, window(127), "qr_tdm_sched"),
         ):
             args = dict(
                 hdim_q=128,
@@ -5413,8 +5425,9 @@ class TestQrTdmSchedTileDispatchAndSpanBounds(unittest.TestCase):
                 seqlen_q=batch * q,
                 max_seqlen_q=q,
                 seqlen_k=batch * k,
+                **mask,
             )
-            with self.subTest(q=q, k=k, batch=batch):
+            with self.subTest(q=q, k=k, batch=batch, mask=mask):
                 self.assertEqual(selected(**args, **logit)[:2], (tag, "t"))
                 self.assertEqual(selected(**args)[:2], ("qr_tdm_sched", "f"))
 
