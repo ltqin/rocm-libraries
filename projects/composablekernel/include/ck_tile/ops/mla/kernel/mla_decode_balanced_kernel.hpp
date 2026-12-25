@@ -27,6 +27,7 @@ struct MlaDecodeBalancedKernel : MlaDecodeKernelBase<Pipeline_>
     using Base = MlaDecodeKernelBase<Pipeline_>;
     using Base::kHdimV;
     using Base::kM0;
+    using Base::kNumCounters;
     using Base::kPartialRow;
     using typename Base::Combine;
     using typename Base::Kargs;
@@ -46,13 +47,15 @@ struct MlaDecodeBalancedKernel : MlaDecodeKernelBase<Pipeline_>
         return static_cast<long_index_t>(Base::GetPaddedRows(max_rows) / kM0) * num_shares;
     }
 
-    // The workspace of a launch, by [row tile][share]: partial O of kM0 rows, then their partial
-    // LSE, then kMaxLevels int32 counters, which are zero before and after a launch.
+    // The workspace of a launch: kNumCounters counters, of which it uses kMaxLevels per slot, then
+    // by [row tile][share], the slots, partial O of kM0 rows, then their partial LSE.
     CK_TILE_HOST static std::size_t
     GetWorkspaceSize(index_t /*batch*/, index_t max_rows, index_t num_shares)
     {
-        return GetNumSlots(max_rows, num_shares) *
-               (kM0 * (kPartialRow + 1) * sizeof(float) + kMaxLevels * sizeof(int32_t));
+        if(num_shares == 1)
+            return 0;
+        return kNumCounters * sizeof(int32_t) +
+               GetNumSlots(max_rows, num_shares) * kM0 * (kPartialRow + 1) * sizeof(float);
     }
 
     CK_TILE_HOST static constexpr dim3 GridSize(const Kargs& kargs)
@@ -216,10 +219,11 @@ struct MlaDecodeBalancedKernel : MlaDecodeKernelBase<Pipeline_>
         const long_index_t num_slots = GetNumSlots(kargs.max_rows, kargs.num_splits);
         const long_index_t slot0 =
             static_cast<long_index_t>(i_tile) * kargs.num_splits + first_share;
-        float* const lse_parts  = kargs.workspace + num_slots * kM0 * kPartialRow;
-        int32_t* const counters = reinterpret_cast<int32_t*>(lse_parts + num_slots * kM0);
+        int32_t* const counters = reinterpret_cast<int32_t*>(kargs.workspace);
+        float* const o_parts    = kargs.workspace + kNumCounters;
+        float* const lse_parts  = o_parts + num_slots * kM0 * kPartialRow;
         ODataType* const o_part0 =
-            reinterpret_cast<ODataType*>(kargs.workspace + slot0 * kM0 * kPartialRow);
+            reinterpret_cast<ODataType*>(o_parts + slot0 * kM0 * kPartialRow);
         LSEDataType* const lse_part0 = lse_parts + slot0 * kM0;
         const auto o_part            = [&](index_t i) {
             return o_part0 + static_cast<long_index_t>(i) * kM0 * kHdimV;

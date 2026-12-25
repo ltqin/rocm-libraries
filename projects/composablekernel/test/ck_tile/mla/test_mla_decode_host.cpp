@@ -250,7 +250,34 @@ TEST(MlaDecodeWorkspace, HoldsPartialsAndCounters)
     // 24 heads take 2 tiles of 16 rows
     a.num_kv_splits = 16;
     EXPECT_EQ(mla_decode_get_workspace_size(a, kFullDevice),
-              std::size_t{2 * 2 * 16 * 16} * (1024 + 4) + 2 * 2 * 16 * 4);
+              std::size_t{2 * 2 * 16 * 16} * (1024 + 4) + kMlaWorkspaceCounters * 4);
+}
+
+TEST(MlaDecodeWorkspace, NotNeededForOneShare)
+{
+    auto a          = make_args(4, 128, 64, 4096); // more tiles of rows than CUs
+    a.rows_per_tile = 16;
+    a.num_kv_splits = kMlaBalanced;
+    EXPECT_EQ(mla_decode_get_plan(a, kFullDevice).num_splits, 1);
+    EXPECT_EQ(mla_decode_get_workspace_size(a, kFullDevice), 0u);
+}
+
+// What the counters of the workspace are enough for.
+TEST(MlaDecodeWorkspace, CountersBoundThePlan)
+{
+    constexpr int kMaxTiles = kMlaWorkspaceCounters / kMlaClusterSplits;
+    for(int batch : {kMaxTiles, kMaxTiles + 1})
+    {
+        auto a          = make_args(batch, 16, 1, 1 << 14);
+        a.num_kv_splits = 64;
+        EXPECT_EQ(mla_decode_get_plan(a, kFullDevice).num_splits,
+                  batch == kMaxTiles ? 64 : kMlaClusterSplits);
+    }
+    auto a          = make_args(1, 128, 1, 1 << 24);
+    a.rows_per_tile = 16;
+    a.num_kv_splits = kMlaBalanced;
+    EXPECT_LE(8 * mla_decode_get_plan(a, {1 << 20, 16}).num_splits * kMlaCountersPerShare,
+              kMlaWorkspaceCounters);
 }
 
 TEST(MlaDecodeWorkspace, EmptyCallsNeedNone)

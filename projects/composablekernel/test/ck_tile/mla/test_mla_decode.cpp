@@ -256,6 +256,50 @@ TEST_F(MlaDecode, RepeatedLaunchesShareTheWorkspace)
     }
 }
 
+// What a launch leaves in the workspace must not be in the way of one of another shape.
+TEST_F(MlaDecode, ShapesShareTheWorkspace)
+{
+    struct Launch
+    {
+        std::vector<int32_t> seqlens_k;
+        int nhead;
+        mla_decode_plan forced;
+    };
+    const std::vector<Launch> launches{
+        {std::vector<int32_t>(8, 8192), 16, {16, 32}},
+        {std::vector<int32_t>(4, 8192), 16, {16, 32}},
+        {{4096}, 16, {16, 64}},
+        {{30000, 64, 700}, 72, {32, kMlaBalanced}},
+        {{9000, 64, 700}, 16, {16, kMlaBalanced}},
+        {{4000}, 64, {64, 32}},
+        {{4000}, 128, {128, 4}},
+        {{20000, 1}, 128, {128, kMlaBalanced}},
+    };
+    ck_tile::DeviceMem workspace(std::size_t{1} << 28);
+    workspace.SetZero();
+    const ck_tile::stream_config config{nullptr, false};
+    for(int round = 0; round < 2; ++round)
+        for(std::size_t i = 0; i < launches.size(); ++i)
+        {
+            SCOPED_TRACE(testing::Message() << "round " << round << ", launch " << i);
+            const auto& l = launches[i];
+            const auto p  = make_mla_decode_problem(std::vector<int32_t>(l.seqlens_k.size(), 1),
+                                                   l.seqlens_k,
+                                                   l.nhead,
+                                                   64,
+                                                   kScale,
+                                                   true,
+                                                   53);
+            auto o        = p.make_o();
+            auto lse      = p.make_lse();
+            auto o_ref    = p.make_o();
+            auto lse_ref  = p.make_lse();
+            ASSERT_GE(run_mla_decode(p, l.forced, true, config, o, lse, &workspace).time_ms, 0.f);
+            p.run_reference(o_ref, lse_ref);
+            EXPECT_TRUE(check_mla_decode(o, lse, true, o_ref, lse_ref));
+        }
+}
+
 // No sequence has a page, and the page table no entry.
 TEST_F(MlaDecode, NoKeysAtAll)
 {

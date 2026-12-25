@@ -54,8 +54,8 @@ struct mla_decode_args
     // Query i of qlen sees the first kv_len - qlen + i + 1 tokens. No effect on a single query.
     bool causal;
 
-    // mla_decode_get_workspace_size bytes, zeroed ahead of the first launch. Launches that share it
-    // must not overlap. Null if that size is 0.
+    // At least mla_decode_get_workspace_size bytes, zeroed ahead of the first launch. Launches of
+    // any shapes can share it one after the other. Null if that size is 0.
     void* workspace_ptr;
 };
 
@@ -89,15 +89,22 @@ inline constexpr ck_tile::index_t kMlaBalanceCost = 1000;
 inline constexpr ck_tile::index_t kMlaClusterSplits = 16;
 inline constexpr ck_tile::index_t kMlaMaxClusters   = 16;
 
-// The largest split count at most n that the kernels can combine.
-inline ck_tile::index_t mla_decode_legal_num_splits(ck_tile::index_t n,
-                                                    ck_tile::index_t max_cluster)
+// Counters of the workspace. A tile takes kMlaClusterSplits if its splits are several clusters, a
+// share of a balanced plan with several shares kMlaCountersPerShare.
+inline constexpr ck_tile::index_t kMlaWorkspaceCounters = 1 << 14;
+inline constexpr ck_tile::index_t kMlaCountersPerShare  = 4;
+
+// The largest split count at most n that the kernels can combine, for num_tiles tiles of rows.
+inline ck_tile::index_t
+mla_decode_legal_num_splits(ck_tile::index_t n, ck_tile::index_t max_cluster, int64_t num_tiles)
 {
     n = std::max<ck_tile::index_t>(n, 1);
     if(max_cluster < kMlaClusterSplits)
         return std::min(n, std::max<ck_tile::index_t>(max_cluster, 1));
     if(n <= kMlaClusterSplits)
         return n;
+    if(num_tiles > kMlaWorkspaceCounters / kMlaClusterSplits)
+        return kMlaClusterSplits;
     return std::min(n / kMlaClusterSplits, kMlaMaxClusters) * kMlaClusterSplits;
 }
 
@@ -149,8 +156,10 @@ inline mla_decode_plan mla_decode_get_plan(const mla_decode_args& a,
             if(work >= least && balanced_rows < rows)
                 balanced_rows *= 2;
     }
+    const int64_t max_shares =
+        std::min(limits.num_cu, kMlaWorkspaceCounters / kMlaCountersPerShare);
     const int64_t num_shares =
-        std::clamp<int64_t>(limits.num_cu / ck_tile::integer_divide_ceil(rows, balanced_rows),
+        std::clamp<int64_t>(max_shares / ck_tile::integer_divide_ceil(rows, balanced_rows),
                             1,
                             std::max<int64_t>(total_k / kMlaMinTokensPerSplit, 1));
     const auto balance = [&]() {
@@ -162,6 +171,10 @@ inline mla_decode_plan mla_decode_get_plan(const mla_decode_args& a,
     if(plan.balanced)
         return balance();
 
+    const auto legal_splits = [&]() {
+        return mla_decode_legal_num_splits(
+            plan.num_splits, limits.max_cluster_size, tiles_of(plan.rows_per_tile));
+    };
     if(plan.num_splits <= 0)
     {
         if(a.max_seqlen_k <= 0 && a.batch > 1)
@@ -177,12 +190,11 @@ inline mla_decode_plan mla_decode_get_plan(const mla_decode_args& a,
         // it if that saves more than its costlier combine.
         const int64_t share    = std::max<int64_t>(total_k / num_shares, 1);
         const int64_t balanced = tokens / std::max<int64_t>(tokens / share, 1);
-        const int64_t even =
-            tokens / mla_decode_legal_num_splits(plan.num_splits, limits.max_cluster_size);
+        const int64_t even     = tokens / legal_splits();
         if(a.batch > 1 && even > balanced + kMlaBalanceCost)
             return balance();
     }
-    plan.num_splits = mla_decode_legal_num_splits(plan.num_splits, limits.max_cluster_size);
+    plan.num_splits = legal_splits();
     return plan;
 }
 

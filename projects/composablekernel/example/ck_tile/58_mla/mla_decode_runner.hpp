@@ -217,7 +217,9 @@ inline mla_decode_run run_mla_decode(const mla_decode_problem& p,
                                      bool has_lse,
                                      const ck_tile::stream_config& config,
                                      ck_tile::HostTensor<ck_tile::bf16_t>& o,
-                                     ck_tile::HostTensor<float>& lse)
+                                     ck_tile::HostTensor<float>& lse,
+                                     // zeroed before its first use; null for one of this run
+                                     const ck_tile::DeviceMem* shared_workspace = nullptr)
 {
     const auto upload = [](ck_tile::DeviceMem& mem, const auto& host) {
         if(std::size(host) > 0)
@@ -273,9 +275,19 @@ inline mla_decode_run run_mla_decode(const mla_decode_problem& p,
     r.plan = mla_decode_get_plan(args, limits);
 
     const std::size_t workspace_bytes = mla_decode_get_workspace_size(args, limits);
-    ck_tile::DeviceMem workspace(std::max<std::size_t>(workspace_bytes, 4));
-    workspace.SetZero();
-    args.workspace_ptr = workspace.GetDeviceBuffer();
+    ck_tile::DeviceMem own_workspace;
+    if(shared_workspace == nullptr && workspace_bytes > 0)
+    {
+        own_workspace.Realloc(workspace_bytes);
+        own_workspace.SetZero();
+        args.workspace_ptr = own_workspace.GetDeviceBuffer();
+    }
+    else if(shared_workspace != nullptr)
+    {
+        if(shared_workspace->GetBufferSize() < workspace_bytes)
+            throw std::invalid_argument("the shared workspace is too small");
+        args.workspace_ptr = shared_workspace->GetDeviceBuffer();
+    }
 
     r.reason = mla_decode_unsupported_reason(args);
     if(!r.reason.empty())

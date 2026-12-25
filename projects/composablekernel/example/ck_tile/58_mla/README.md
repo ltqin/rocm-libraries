@@ -32,8 +32,8 @@ layout: `qo_indptr`, `kv_indptr`, `kv_indices` and `kv_last_page_lens` describe 
   does not follow from the 576 dims.
 * `max_seqlen_k` lets the library choose how to cut the KV. Without it a batch of several sequences is
   taken for uneven.
-* `workspace_ptr` needs `mla_decode_get_workspace_size` bytes, set to zero once ahead of the first
-  launch. Launches that share it must not overlap.
+* `workspace_ptr` needs at least `mla_decode_get_workspace_size` bytes, set to zero once ahead of the
+  first launch. Launches of any shapes can then share it, one after the other.
 * `mla_decode_unsupported_reason` tells whether a call can run: up to 128 heads, and up to 64 query
   tokens per sequence. Pages can have any size; those of a multiple of 16 tokens are faster.
 

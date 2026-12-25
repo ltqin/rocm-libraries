@@ -25,6 +25,9 @@ using Pipeline =
                        ck_tile::MlaDecodePipelineTdmTall<Problem<RowsPerTile, GathersTokens>>,
                        ck_tile::MlaDecodePipelineTdm<Problem<RowsPerTile, GathersTokens>>>;
 
+static_assert(ck_tile::MlaDecodeBalancedKernel<Pipeline<16, false>>::kMaxLevels ==
+              kMlaCountersPerShare);
+
 // A workgroup takes a CU's LDS, so a wave has all VGPRs of its SIMD.
 using Attr = ck_tile::kernel_attr_for<ck_tile::gfx125_t, ck_tile::kernel_attr_max_waves_per_eu<1>>;
 
@@ -58,7 +61,8 @@ float launch(K kernel,
              ck_tile::index_t num_splits,
              const ck_tile::stream_config& config)
 {
-    static_assert(K::Combine::kMaxShares == kMlaClusterSplits);
+    static_assert(K::Combine::kMaxShares == kMlaClusterSplits &&
+                  K::kNumCounters == kMlaWorkspaceCounters);
     const typename K::Kargs kargs{static_cast<const ck_tile::bf16_t*>(a.q_ptr),
                                   static_cast<const ck_tile::bf16_t*>(a.kv_ptr),
                                   static_cast<ck_tile::bf16_t*>(a.o_ptr),
@@ -116,14 +120,14 @@ std::string mla_decode_unsupported_reason(const mla_decode_args& a)
     if(a.max_seqlen_q > Pipeline<16, false>::kMaxHidden)
         return "more than " + std::to_string(Pipeline<16, false>::kMaxHidden) +
                " query tokens per sequence";
-    const auto plan = mla_decode_get_plan(a, mla_decode_get_limits());
-    if(plan.rows_per_tile != 16 && plan.rows_per_tile != 32 && plan.rows_per_tile != 64 &&
-       plan.rows_per_tile != 128)
-        return "rows_per_tile is not 16, 32, 64 or 128";
     if(a.page_size < 1)
         return "empty pages";
     if(!(a.sm_scale > 0.f))
         return "sm_scale is not positive";
+    const auto plan = mla_decode_get_plan(a, mla_decode_get_limits());
+    if(plan.rows_per_tile != 16 && plan.rows_per_tile != 32 && plan.rows_per_tile != 64 &&
+       plan.rows_per_tile != 128)
+        return "rows_per_tile is not 16, 32, 64 or 128";
     if(a.workspace_ptr == nullptr && mla_decode_get_workspace_size(a, mla_decode_get_limits()) > 0)
         return "no workspace";
     return {};

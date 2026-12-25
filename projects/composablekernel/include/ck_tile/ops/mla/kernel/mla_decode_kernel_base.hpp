@@ -37,6 +37,11 @@ struct MlaDecodeKernelBase
     // A partial O of the workspace is ODataType, a row in this many floats.
     static constexpr index_t kPartialRow = kHdimV * sizeof(ODataType) / sizeof(float);
 
+    // int32 counters at the start of the workspace, zero before and after a launch. Partial results
+    // follow behind all of them, however few a launch uses: launches of different shapes share a
+    // workspace, and what one leaves there must not be where the next one counts.
+    static constexpr index_t kNumCounters = 1 << 14;
+
     CK_TILE_HOST_DEVICE static constexpr index_t GetPaddedRows(index_t max_rows)
     {
         return integer_least_multiple(max_rows, kM0);

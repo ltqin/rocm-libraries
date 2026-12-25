@@ -19,6 +19,7 @@ struct MlaDecodeKernel : MlaDecodeKernelBase<Pipeline_>
     using Base = MlaDecodeKernelBase<Pipeline_>;
     using Base::kHdimV;
     using Base::kM0;
+    using Base::kNumCounters;
     using Base::kPartialRow;
     using typename Base::Combine;
     using typename Base::GroupCombine;
@@ -28,9 +29,8 @@ struct MlaDecodeKernel : MlaDecodeKernelBase<Pipeline_>
 
     static constexpr index_t kMaxClusterSplits = Combine::kMaxShares;
 
-    // The workspace of a launch: partial O, then partial LSE, both [batch][num_splits][rows], then
-    // int32 counters [batch][row tile][kMaxClusterSplits], which are zero before and after a
-    // launch.
+    // The workspace of a launch: kNumCounters counters, of which several clusters use [batch][row
+    // tile][kMaxClusterSplits], then partial O, then partial LSE, both [batch][num_splits][rows].
     CK_TILE_HOST static std::size_t
     GetWorkspaceSize(index_t batch, index_t max_rows, index_t num_splits)
     {
@@ -38,8 +38,8 @@ struct MlaDecodeKernel : MlaDecodeKernelBase<Pipeline_>
             return 0;
         const std::size_t tiles =
             static_cast<std::size_t>(batch) * Base::GetPaddedRows(max_rows) / kM0;
-        return tiles * num_splits * kM0 * (kPartialRow + 1) * sizeof(float) +
-               tiles * kMaxClusterSplits * sizeof(int32_t);
+        return kNumCounters * sizeof(int32_t) +
+               tiles * num_splits * kM0 * (kPartialRow + 1) * sizeof(float);
     }
 
     CK_TILE_HOST static constexpr dim3 GridSize(const Kargs& kargs)
@@ -112,8 +112,9 @@ struct MlaDecodeKernel : MlaDecodeKernelBase<Pipeline_>
     {
         const index_t rows           = Base::GetPaddedRows(kargs.max_rows);
         const long_index_t part_rows = static_cast<long_index_t>(kargs.num_splits) * rows;
-        float* const lse_parts       = kargs.workspace + kargs.batch * part_rows * kPartialRow;
-        const typename Combine::Partials parts{kargs.workspace + i_batch * part_rows * kPartialRow,
+        float* const o_parts         = kargs.workspace + kNumCounters;
+        float* const lse_parts       = o_parts + kargs.batch * part_rows * kPartialRow;
+        const typename Combine::Partials parts{o_parts + i_batch * part_rows * kPartialRow,
                                                lse_parts + i_batch * part_rows,
                                                kPartialRow,
                                                1,
@@ -150,7 +151,7 @@ struct MlaDecodeKernel : MlaDecodeKernelBase<Pipeline_>
         else
         {
             int32_t* const counters =
-                reinterpret_cast<int32_t*>(lse_parts + kargs.batch * part_rows) +
+                reinterpret_cast<int32_t*>(kargs.workspace) +
                 (static_cast<long_index_t>(i_batch) * (rows / kM0) + i_tile) * kMaxClusterSplits;
             Combine::CombineClusters(parts,
                                      out,
