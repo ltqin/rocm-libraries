@@ -147,7 +147,8 @@ struct BlockFmhaSplitKVClusterCombine
 
     // Counts the workgroup on a counter that is zero before the first of count arrivals. True for
     // the last one, which can then read at device scope what the others stored, and which leaves
-    // the counter at zero. All waves call it; smem: LDS no longer in use, one int32.
+    // the counter at zero. All waves call it; smem: LDS no longer in use, one int32, which is free
+    // again when it returns.
     //
     // There is no release / acquire around the count (their global_wb / global_inv cost more than
     // the combine). That holds because the rows the last workgroup reads are stored at device scope
@@ -170,7 +171,9 @@ struct BlockFmhaSplitKVClusterCombine
             *is_last = last ? 1 : 0;
         }
         block_sync_lds();
-        return *is_last != 0;
+        const bool result = *is_last != 0;
+        block_sync_lds();
+        return result;
     }
 
     // Combines num_parts <= kParts partials of a tile: the workspace slots i_first + i * step.
