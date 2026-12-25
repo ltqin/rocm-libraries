@@ -1621,6 +1621,13 @@ struct FmhaFwdPagedKVKernel
         }
 
         EpiloguePipeline{}(o_dram_window, o_acc_tile, nullptr);
+
+        // The next workgroup takes this LDS (see lds_flush); the async store above flushes itself.
+        if constexpr(kUsesTdmAffineDramPath)
+        {
+            s_wait_tensorcnt<0>();
+            lds_flush(smem_ptr);
+        }
     }
 };
 
