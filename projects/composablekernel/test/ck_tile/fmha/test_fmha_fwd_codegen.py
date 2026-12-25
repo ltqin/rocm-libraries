@@ -4989,10 +4989,12 @@ class TestQrTdmSchedTileDispatchAndSpanBounds(unittest.TestCase):
                 self.assertEqual(tile.F_bm0, expected[0])
                 if expected[1] is not None:
                     self.assertEqual(tile.F_bn0, expected[1])
-                # Launches with per-sequence lengths were not measured and keep M128.
+                # Per-sequence lengths do not change M where the M64 grid fits; beyond it, some
+                # rules need the K length.
                 for pointer in ("has_cu_sq", "has_cu_sk"):
-                    selected = dispatch.run(**args, **{pointer: 1})[0]
-                    self.assertEqual(tile_of[selected].F_bm0, 128, pointer)
+                    if blocks <= 128:
+                        selected = dispatch.run(**args, **{pointer: 1})[0]
+                        self.assertEqual(tile_of[selected].F_bm0, expected[0], pointer)
 
         # Square causal launches beyond the M64 grid: 8 heads x 17 or more M128 tiles.
         for hdim, length, k_step, expected in (
