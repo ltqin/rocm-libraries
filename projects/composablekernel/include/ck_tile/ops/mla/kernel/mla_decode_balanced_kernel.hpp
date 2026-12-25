@@ -61,7 +61,7 @@ struct MlaDecodeBalancedKernel : MlaDecodeKernelBase<Pipeline_>
     {
         return dim3(Base::GetPaddedRows(kargs.max_rows) / kM0 * kargs.num_splits, 1, 1);
     }
-    CK_TILE_HOST static constexpr dim3 ClusterSize(const Kargs&) { return dim3(1, 1, 1); }
+    CK_TILE_HOST static constexpr dim3 ClusterSize(const Kargs&, index_t) { return dim3(1, 1, 1); }
 
     CK_TILE_DEVICE void operator()(Kargs kargs) const
     {

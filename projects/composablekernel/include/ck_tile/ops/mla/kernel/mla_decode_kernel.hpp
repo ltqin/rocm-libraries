@@ -45,10 +45,20 @@ struct MlaDecodeKernel : MlaDecodeKernelBase<Pipeline_>
     {
         return dim3(Base::GetPaddedRows(kargs.max_rows) / kM0 * kargs.num_splits, kargs.batch, 1);
     }
-    CK_TILE_HOST static constexpr dim3 ClusterSize(const Kargs& kargs)
+    // The splits of a row tile, which combine their results, and as many row tiles as fit: those of
+    // a split read the same KV, and next to each other they share the L2 cache.
+    // max_size: of the device, see get_max_cluster_size
+    CK_TILE_HOST static constexpr dim3 ClusterSize(const Kargs& kargs, index_t max_size)
     {
-        return dim3(min(kargs.num_splits, kMaxClusterSplits), 1, 1);
+        if(kargs.num_splits > kMaxClusterSplits)
+            return dim3(kMaxClusterSplits, 1, 1);
+        const index_t row_tiles = Base::GetPaddedRows(kargs.max_rows) / kM0;
+        index_t together        = max(min(max_size / kargs.num_splits, row_tiles), index_t{1});
+        while(row_tiles % together != 0)
+            --together;
+        return dim3(kargs.num_splits * together, 1, 1);
     }
+
     CK_TILE_DEVICE void operator()(Kargs kargs) const
     {
 #if defined(__gfx125__)

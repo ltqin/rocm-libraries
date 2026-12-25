@@ -68,10 +68,14 @@ float launch(K kernel,
                                   num_splits,
                                   static_cast<float>(a.sm_scale * C_LOG2E),
                                   a.causal};
-    return ck_tile::launch_kernel(
-        config,
-        ck_tile::make_cluster_kernel<0, Attr>(
-            kernel, K::ClusterSize(kargs), K::GridSize(kargs), K::BlockSize(), 0, kargs));
+    return ck_tile::launch_kernel(config,
+                                  ck_tile::make_cluster_kernel<0, Attr>(
+                                      kernel,
+                                      K::ClusterSize(kargs, ck_tile::get_max_cluster_size()),
+                                      K::GridSize(kargs),
+                                      K::BlockSize(),
+                                      0,
+                                      kargs));
 }
 
 } // namespace
