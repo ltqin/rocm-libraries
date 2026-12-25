@@ -3172,11 +3172,29 @@ TEST_P(SplitKvSinkSoftCap, DataTypeConfig)
         CHECK_SPLITKV_RESULT(result);
 }
 
+static int PrintedClusterSplits(const std::string& out);
+static bool HasFullCluster();
+
+// The splits of a prefill that a workgroup cluster combines in the split kernel; 0: the combine
+// kernel runs. num_heads: batch * nhead. Counts up to an eighth above a cluster drop to it.
+template <typename DataTypeConfig>
+static int ExpectedPrefillClusterSplits(
+    int hdim, int num_heads, int seqlen_q, int num_splits, bool sink_tokens)
+{
+    if(hdim == 256 || 17 < num_splits)
+        return 0;
+    const bool sched_tile = hdim == 64 && !sink_tokens && num_splits <= 16;
+    const int num_cus     = static_cast<int>(ck_tile::get_num_cus());
+    if(!sched_tile && num_cus <= num_heads * ck_tile::integer_divide_ceil(seqlen_q, 64))
+        return 0;
+    return std::min(num_splits, 16);
+}
+
 // Prefill rows of batch mode: on gfx125 up to 16 splits of a query tile combine in one workgroup
 // cluster, more take the combine kernel. The sink tokens of a window mask need other instances
 // than the sink logit.
 class SplitKvPrefillCombine
-    : public TestWithParam<std::tuple<std::tuple<int, int>, int, int, bool, int, std::string>>
+    : public TestWithParam<std::tuple<std::tuple<int, int>, int, int, bool, std::string>>
 {
 };
 
@@ -3185,23 +3203,25 @@ GTEST_ALLOW_UNINSTANTIATED_PARAMETERIZED_TEST(SplitKvPrefillCombine);
 INSTANTIATE_TEST_SUITE_P(TestCkTileFmhaFwd,
                          SplitKvPrefillCombine,
                          Combine(SplitKVHDimValues,
-                                 Values(256, 257),  // seqlen_q
-                                 Values(3, 16, 18), // num_splits, 18 stays above a cluster
-                                 Bool(),            // lse
-                                 Values(0, 1),      // init_sink
+                                 Values(256, 257), // seqlen_q: whole tiles, a partial last one
+                                 Values(2, 3, 8, 16, 17, 18), // num_splits
+                                 Bool(),                      // an LSE output, or a sink logit
                                  Values("0", "b", "b:20,9", "t:127,0,3")));
 
 TEST_P(SplitKvPrefillCombine, DataTypeConfig)
 {
-    auto [hdims, seqlen_q, num_splits, lse, init_sink, mask_str] = GetParam();
-    auto [hdim_q, hdim_v]                                        = hdims;
+    auto [hdims, seqlen_q, num_splits, lse, mask_str] = GetParam();
+    auto [hdim_q, hdim_v]                             = hdims;
+    if(hdim_q == 256 && num_splits != 3)
+        GTEST_SKIP() << "head dim 256 takes the combine kernel for every split count";
 
+    testing::internal::CaptureStdout();
     auto result = fmha_fwd_run<DataTypeConfig>(
         mode_enum::batch,
-        2,          // batch
-        4,          // nhead
-        2,          // nhead_k
-        {seqlen_q}, // whole query tiles, and a partial last one
+        2, // batch
+        4, // nhead
+        2, // nhead_k
+        {seqlen_q},
         {1100},
         hdim_q,
         hdim_v,
@@ -3230,11 +3250,17 @@ TEST_P(SplitKvPrefillCombine, DataTypeConfig)
         num_splits,
         init_method,
         static_cast<uint32_t>(ck_tile::EnvValue(CK_TILE_ENV(CK_TILE_TEST_SEED))),
-        1, // do_validation, without which this checks nothing
-        init_sink,
-        0, // pack_gqa
+        1,           // do_validation, without which this checks nothing
+        lse ? 0 : 1, // init_sink
+        0,           // pack_gqa
         stream_config);
+    const std::string out = testing::internal::GetCapturedStdout();
     CHECK_SPLITKV_RESULT(result);
+    if(ck_tile::is_any_of<DataTypeConfig, FmhaFwdFp16, FmhaFwdBf16>::value && HasFullCluster())
+        EXPECT_EQ(PrintedClusterSplits(out),
+                  ExpectedPrefillClusterSplits<DataTypeConfig>(
+                      hdim_q, 2 * 4, seqlen_q, num_splits, mask_str == "t:127,0,3"))
+            << out;
 }
 
 // More query tiles than CUs, where the 64-row tile keeps the combine kernel.
@@ -3254,6 +3280,7 @@ TEST_P(SplitKvPrefillManyTiles, DataTypeConfig)
     auto [hdims, num_splits, mask_str] = GetParam();
     auto [hdim_q, hdim_v]              = hdims;
 
+    testing::internal::CaptureStdout();
     auto result = fmha_fwd_run<DataTypeConfig>(
         mode_enum::batch,
         16, // batch
@@ -3292,7 +3319,51 @@ TEST_P(SplitKvPrefillManyTiles, DataTypeConfig)
         0, // init_sink
         0, // pack_gqa
         stream_config);
+    const std::string out = testing::internal::GetCapturedStdout();
     CHECK_SPLITKV_RESULT(result);
+    if(ck_tile::is_any_of<DataTypeConfig, FmhaFwdFp16, FmhaFwdBf16>::value && HasFullCluster())
+        EXPECT_EQ(
+            PrintedClusterSplits(out),
+            ExpectedPrefillClusterSplits<DataTypeConfig>(hdim_q, 16 * 16, 130, num_splits, false))
+            << out;
+}
+
+// The automatic split count of the example for the qr_tdm_sched split-KV instances.
+TEST(TestCkTileFmhaFwd, SchedPrefillNumSplits)
+{
+    const auto splits = [](int num_heads, int seqlen_q, int seqlen_k, const char* mask) {
+        return sched_prefill_num_splits(num_heads,
+                                        seqlen_q,
+                                        seqlen_k,
+                                        mask_info::decode(mask, seqlen_q, seqlen_k),
+                                        256, // num_cus
+                                        16); // max_cluster
+    };
+    // two workgroups per CU, a cluster at most
+    EXPECT_EQ(splits(16, 128, 16512, "b"), 16);
+    EXPECT_EQ(splits(16, 512, 16896, "b"), 8);
+    EXPECT_EQ(splits(16, 1024, 17408, "b"), 4);
+    // 192 keys a split, and four splits or none
+    EXPECT_EQ(splits(1, 128, 768, "0"), 4);
+    EXPECT_EQ(splits(1, 128, 767, "0"), 1);
+    EXPECT_EQ(splits(1, 128, 1536, "0"), 8);
+    // the keys a row attends to: a window and its tile, half of a causal triangle
+    EXPECT_EQ(splits(1, 128, 16384, "b:127,0"), 1);
+    EXPECT_EQ(splits(1, 128, 16384, "b:1407,0"), 4);
+    EXPECT_EQ(splits(1, 1536, 1536, "t"), 4);
+    EXPECT_EQ(splits(1, 4096, 1024, "b"), 1);
+    // long keys up to one query tile per CU
+    EXPECT_EQ(splits(255, 128, 4096, "0"), 4);
+    EXPECT_EQ(splits(255, 128, 4095, "0"), 1);
+    EXPECT_EQ(splits(256, 128, 8192, "0"), 4);
+    EXPECT_EQ(splits(256, 128, 8191, "0"), 1);
+    EXPECT_EQ(splits(257, 128, 65536, "0"), 1);
+    // very long keys of a few query tiles
+    EXPECT_EQ(splits(3, 128, 49152, "0"), 64);
+    EXPECT_EQ(splits(3, 128, 49151, "0"), 16);
+    EXPECT_EQ(splits(4, 128, 49152, "0"), 16);
+    EXPECT_EQ(splits(8, 128, 131072, "0"), 64);
+    EXPECT_EQ(splits(9, 128, 1 << 20, "0"), 16);
 }
 
 // SplitKvSinkSoftCap pins the mode to batch, the page size to 0 and the sink
