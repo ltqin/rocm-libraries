@@ -112,7 +112,7 @@ struct MlaDecodePipelineTdm : MlaDecodeTdmBase<Problem_>
         const auto wait_blocks = [](index_t in_flight) {
             static_for<0, kStages, 1>{}([&](auto i) {
                 if(in_flight == i)
-                    s_wait_tensorcnt<i * Base::kTransfersPerBlock>();
+                    Base::template WaitTransfers<i * Base::kTransfersPerBlock>();
             });
         };
         // Until the wave's part of tile i_tile is in LDS; tiles up to i_tile + 1, and the first
@@ -301,7 +301,7 @@ struct MlaDecodePipelineTdm : MlaDecodeTdmBase<Problem_>
                     if constexpr(kHasQK && j == 0)
                     {
                         if constexpr(kSteady)
-                            s_wait_tensorcnt<Base::kTransfersPerBlock>();
+                            Base::template WaitTransfers<Base::kTransfersPerBlock>();
                         else
                             wait_tile(i_tile + 1);
                     }

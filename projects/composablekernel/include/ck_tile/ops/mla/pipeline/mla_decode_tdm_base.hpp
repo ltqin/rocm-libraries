@@ -199,6 +199,16 @@ struct MlaDecodeTdmBase
     // rescaling O takes a multiply per output, and P up to 2^kMaxLead does no harm in bf16.
     static constexpr float kMaxLead = 8.f;
 
+    // Until at most kInFlight transfers are not in LDS yet. The compiler does not know that reads
+    // of LDS depend on that, and moves them ahead of the wait unless something holds it.
+    template <index_t kInFlight>
+    CK_TILE_DEVICE static void WaitTransfers()
+    {
+        s_wait_tensorcnt<kInFlight>();
+        compiler_memory_fence();
+        __builtin_amdgcn_sched_barrier(0);
+    }
+
     // scalar load: the page table is uniform and read-only
     CK_TILE_DEVICE static int32_t LoadPageId(const TokenRange& range, index_t i_page)
     {
