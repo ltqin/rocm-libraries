@@ -2115,11 +2115,14 @@ GFX125_QR_TDM_PINGPONG_RANGE = (
 
 # Group-mode sink-logit calls that pingpong serves faster than qr_tdm_sched: the last M128
 # tile holds at most 64 query rows, so M64 tiles save half of it, and the average K
-# (seqlen_k is the total over the sequences) is too short for qr_tdm_sched to make up for it.
+# (seqlen_k is the total over the sequences) or the attention window is too short for
+# qr_tdm_sched to make up for it.
 GFX125_QR_TDM_PINGPONG_GROUP_SINK_RANGE = (
     f"{GFX125_QR_TDM_PINGPONG_RANGE}"
     " && a.max_seqlen_q > 128 && a.max_seqlen_q <= 320 && (a.max_seqlen_q - 1) % 128 < 64"
-    " && 2LL * a.seqlen_k < 3LL * a.max_seqlen_q * a.batch"
+    " && (2LL * a.seqlen_k < 3LL * a.max_seqlen_q * a.batch"
+    " || (t.mask_type != mask_enum::no_mask && a.window_size_left >= 0"
+    " && a.window_size_right >= 0 && a.window_size_left + a.window_size_right <= 256))"
 )
 
 # Paired gfx1250 FP16/BF16 measurements cover both layouts, supported padded strides,
