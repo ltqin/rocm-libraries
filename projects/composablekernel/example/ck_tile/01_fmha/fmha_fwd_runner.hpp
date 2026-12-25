@@ -209,13 +209,17 @@ int override_num_splits_if_necessary(int batch,
 
 // Splits of a gfx125 fp16 / bf16 D64 prefill on qr_tdm_sched, whose splits combine in one workgroup
 // cluster a query tile: up to two workgroups per CU with three 64-key tiles or more a split. Two
-// splits do not pay for the combine.
+// splits do not pay for the combine. Very long keys of a few query tiles take more splits than a
+// cluster holds, and the combine kernel.
 inline int sched_prefill_num_splits(
     int num_heads, int seqlen_q, int seqlen_k, const mask_info& mask, int num_cus, int max_cluster)
 {
     constexpr int kM0              = 128;
     constexpr int kMinKeysPerSplit = 192;
     constexpr int kMinSplits       = 4;
+    constexpr int kLongSplits      = 64;
+    constexpr int kLongKeys        = 48 * 1024;
+    constexpr int kLongKeysPerTile = 15 * 1024;
 
     // keys the rows of a query tile attend to on average
     int num_keys = seqlen_k;
@@ -228,6 +232,9 @@ inline int sched_prefill_num_splits(
                                                              : seqlen_k - seqlen_q / 2;
     }
     const int num_blocks = num_heads * ck_tile::integer_divide_ceil(seqlen_q, kM0);
+    if(kLongKeys <= num_keys && num_blocks <= num_keys / kLongKeysPerTile &&
+       kLongSplits * num_blocks <= 2 * num_cus)
+        return kLongSplits;
     const int limit =
         std::min({max_cluster, 2 * num_cus / num_blocks, num_keys / kMinKeysPerSplit});
     int num_splits = 1;

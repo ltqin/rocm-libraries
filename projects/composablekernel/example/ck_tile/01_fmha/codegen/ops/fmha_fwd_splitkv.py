@@ -199,7 +199,12 @@ static int prefill_cluster_splits(const fmha_fwd_splitkv_args& a)
 {{
 #if CK_TILE_ENABLE_CLUSTER_LAUNCH
     using k_ = fmha_kernel;
-    if(!k_::kPrefillClusterCombine || a.o_ptr == nullptr)
+    if(!k_::kPrefillClusterCombine || a.max_seqlen_q < 2 || a.o_ptr == nullptr)
+        return 0;
+    // on the 64-row tile, a cluster for every CU or more is slower than the combine kernel
+    constexpr int kM0 = k_::FmhaPipeline::kM0;
+    if(kM0 == 64 && static_cast<int64_t>(ck_tile::get_num_cus()) <=
+                        int64_t{{a.batch}} * a.nhead_q * ck_tile::integer_divide_ceil(a.max_seqlen_q, kM0))
         return 0;
     const int max_cluster = std::min<int>(ck_tile::get_max_cluster_size(), k_::kMaxClusterSplits);
     if(a.num_splits < 2 || max_cluster < a.num_splits)
@@ -991,7 +996,7 @@ class FmhaFwdSplitKVKernel:
             ),
             # the TDM pipelines always take uneven splits
             F_uneven="true"
-            if self.F_pipeline.tag in TDM_PIPELINES_TAG
+            if self.F_pipeline.tag in TDM_PIPELINES_TAG + ["qr_tdm_sched"]
             else "kHasUnevenSplits",
             F_page_shorter_than_tile=BOOL_MAP[
                 "t"

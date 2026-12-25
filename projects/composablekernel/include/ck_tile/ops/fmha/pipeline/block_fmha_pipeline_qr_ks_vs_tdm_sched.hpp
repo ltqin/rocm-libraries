@@ -472,9 +472,6 @@ struct BlockFmhaPipelineQRKSVSTdmSched
          std::is_same_v<
              FmhaMask,
              SplitKVAttentionMask<SimplifiedGenericAttentionMask<true>, false, SplitCountMdiv>> ||
-         std::is_same_v<
-             FmhaMask,
-             SplitKVAttentionMask<SimplifiedGenericAttentionMask<true>, false, index_t>> ||
          is_generic_attention_mask_v<FmhaMask>);
 
     // Causal/window mask of one score tile: each row's valid key range is formed once, so every

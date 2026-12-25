@@ -1238,10 +1238,8 @@ struct BlockFmhaFwdSplitKVPipelineQRKSVSTdmPingPong
 template <typename Problem_>
 struct BlockFmhaFwdSplitKVTdmSchedProblem : BlockFmhaFwdSplitKVRangeProblem<Problem_>
 {
-    using FmhaMask =
-        SplitKVAttentionMask<typename Problem_::FmhaMask,
-                             false,
-                             std::conditional_t<Problem_::kIsGroupMode, index_t, SplitCountMdiv>>;
+    static_assert(!Problem_::kIsGroupMode, "qr_tdm_sched split-kv is batch mode only");
+    using FmhaMask = SplitKVAttentionMask<typename Problem_::FmhaMask, false, SplitCountMdiv>;
 
     static constexpr bool kHasSink = false;
 };

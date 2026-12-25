@@ -162,12 +162,13 @@ struct FmhaFwdSplitKVKernel
                       (kMergeNumHeadGroupsSeqLenQ && !kIsGroupMode && kUsesTdmAffineDramPath),
                   "cluster combine: merged-head batch mode on the gfx1250 TDM pipelines");
     // Prefill tiles (rows of one Q head) can combine their splits the same way when launched
-    // as one cluster a tile; kargs.prefill_combine.o_ptr selects it at launch.
+    // as one cluster a tile; kargs.prefill_combine.o_ptr selects it at launch. The combine clips
+    // to seqlen_q and hdim_v (a multiple of 8, as dispatch requires) itself, so the padding of the
+    // instance does not matter.
     static constexpr bool kPrefillClusterCombine =
         !kClusterCombine && !kMergeNumHeadGroupsSeqLenQ && !kIsGroupMode && !kIsPagedKV &&
-        kUsesTdmAffineDramPath && kPadSeqLenQ && !kPadHeadDimV &&
-        std::is_same_v<ODataType, OaccDataType> && sizeof(QDataType) == 2 &&
-        FmhaPipeline::kM0 >= 64 && FmhaPipeline::kN1 <= 128;
+        kUsesTdmAffineDramPath && std::is_same_v<ODataType, OaccDataType> &&
+        sizeof(QDataType) == 2 && FmhaPipeline::kM0 >= 64 && FmhaPipeline::kN1 <= 128;
     // splits one cluster combines; a cluster holds at most 16 workgroups
     static constexpr index_t kMaxClusterSplits = 16;
     // the combine of the splits of a tile by the workgroups of its cluster(s); kBlockSize is the
@@ -1194,11 +1195,11 @@ struct FmhaFwdSplitKVKernel
                                  static_cast<long_index_t>(i_nhead_k) * kargs.nhead_stride_v +
                                  batch_offset_v;
 
-        ODataType* o_acc_ptr = reinterpret_cast<ODataType*>(kargs.o_acc_ptr) +
-                               static_cast<long_index_t>(i_nhead) *
-                                   (kMergeNumHeadGroupsSeqLenQ ? kargs.nhead_ratio_qk : 1) *
-                                   kargs.nhead_stride_o_acc +
-                               batch_offset_o_acc + i_split * kargs.split_stride_o_acc;
+        ODataType* o_acc_ptr =
+            reinterpret_cast<ODataType*>(kargs.o_acc_ptr) +
+            static_cast<long_index_t>(i_nhead) *
+                (kMergeNumHeadGroupsSeqLenQ ? kargs.nhead_ratio_qk : 1) * kargs.nhead_stride_o_acc +
+            batch_offset_o_acc + static_cast<long_index_t>(i_split) * kargs.split_stride_o_acc;
 
         // Q/K/V DRAM and DRAM window
         // The merged rows, (Q head of the group, seqlen_q), of the Q, lse_acc and o_acc views.
@@ -1516,11 +1517,13 @@ struct FmhaFwdSplitKVKernel
         // lse acc
         auto lse_acc_dram_window = [&, i_nhead_ = i_nhead, i_split_ = i_split]() {
             constexpr auto lse_acc_dram_window_lengths = make_tuple(number<FmhaPipeline::kM0>{});
-            LSEDataType* lse_acc_ptr = reinterpret_cast<LSEDataType*>(kargs.lse_acc_ptr) +
-                                       static_cast<long_index_t>(i_nhead_) *
-                                           (kMergeNumHeadGroupsSeqLenQ ? kargs.nhead_ratio_qk : 1) *
-                                           kargs.nhead_stride_lse_acc +
-                                       batch_offset_lse_acc + i_split_ * kargs.split_stride_lse_acc;
+            LSEDataType* lse_acc_ptr =
+                reinterpret_cast<LSEDataType*>(kargs.lse_acc_ptr) +
+                static_cast<long_index_t>(i_nhead_) *
+                    (kMergeNumHeadGroupsSeqLenQ ? kargs.nhead_ratio_qk : 1) *
+                    kargs.nhead_stride_lse_acc +
+                batch_offset_lse_acc +
+                static_cast<long_index_t>(i_split_) * kargs.split_stride_lse_acc;
 
             const auto lse_acc_dram = [&] {
                 const auto lse_acc_dram_naive = [&] {

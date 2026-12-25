@@ -4,7 +4,10 @@
 # SPDX-License-Identifier: MIT
 
 import os
+import re
+import subprocess
 import sys
+import tempfile
 import unittest
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -114,6 +117,44 @@ class SplitKvSchedTest(unittest.TestCase):
                 if getattr(k.F_pipeline, "tag", None) == "qr_tdm_sched"
             ]
         )
+
+    def test_sched_renders_one_split_pattern_and_leaves_decode(self):
+        sched = [
+            k
+            for k in self._kernels(dims=(64,))
+            if getattr(k.F_pipeline, "tag", None) == "qr_tdm_sched"
+        ]
+        self.assertTrue(sched)
+        for k in sched:
+            # The pipeline always takes uneven splits: a second kernel would be a duplicate.
+            traits = re.sub(r"\s+", "", k.template.split("fmha_pipeline_problem")[0])
+            self.assertIn("true,kMergeNumHeadGroupsSeqLenQ,", traits)
+            self.assertIn("a.max_seqlen_q < 2 ||", k.template)
+
+    def test_sched_sources_use_expert_scheduling(self):
+        flags = os.path.join(_FMHA_EXAMPLE, "cmake", "fmha_fwd_source_flags.cmake")
+        name = next(
+            k.filename
+            for k in self._kernels(dims=(64,))
+            if getattr(k.F_pipeline, "tag", None) == "qr_tdm_sched"
+        )
+        for source, expected in (
+            (name, True),
+            (name.replace("qr_tdm_sched", "qr_tdm"), False),
+        ):
+            script = (
+                f'include("{flags}")\n'
+                f'ck_tile_fmha_fwd_get_source_compile_options("{source}" out)\n'
+                'message("${out}")\n'
+            )
+            with tempfile.TemporaryDirectory() as directory:
+                path = os.path.join(directory, "flags.cmake")
+                with open(path, "w") as f:
+                    f.write(script)
+                out = subprocess.run(
+                    ["cmake", "-P", path], capture_output=True, text=True, check=True
+                ).stderr
+            self.assertEqual("-amdgpu-expert-scheduling-mode" in out, expected, source)
 
     def test_sched_contract_and_order(self):
         # Dispatch takes the first hit in emission order, so sched goes ahead of the qr_tdm

@@ -8,17 +8,18 @@
 namespace ck_tile {
 
 // How the workgroups of a split-KV tile combine the partial results of its splits themselves,
-// for split kernels launched in workgroup clusters (see FmhaFwdSplitKVKernel). seqlen_q is 1, so
-// a row is a Q head of the tile's head group.
+// for split kernels launched in workgroup clusters (see FmhaFwdSplitKVKernel). For decode
+// (Combine, CombineClusters) seqlen_q is 1, so a row is a Q head of the tile's head group. For
+// prefill (CombineTile) the rows are query rows of one Q head.
 //
 // A split leaves its O, divided by the row sum and in the output's type FinalODataType, in the
 // leading bytes of its rows of the O workspace, and the LSE of its rows in the LSE workspace.
 // The workgroups share the rows of the tile: workgroup i_share of num_shares combines rows
 // [i_share * rows_per, ...) with rows_per = ceil(kM0 / num_shares).
 //
-// The partials are read with plain loads whose offsets are all set up ahead of the first one,
-// not through tile windows: the split stride is a run-time value, and loads that wait for an
-// address, or bounds-checked window loads, cost more than the rest of the combine.
+// The partials are read with plain loads, not through tile windows: the split stride is a
+// run-time value, and bounds-checked window loads cost more than the rest of the combine. Decode
+// also sets up the offsets of all its loads ahead of the first one.
 template <typename OaccDataType_,
           typename FinalODataType_,
           typename LSEDataType_,
