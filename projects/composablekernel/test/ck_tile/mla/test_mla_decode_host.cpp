@@ -213,6 +213,23 @@ TEST(MlaDecodePlan, UnevenBatchesAreBalanced)
     EXPECT_FALSE(is_balanced(1, 64, 131072, 131072));
 }
 
+// The less KV a CU has, the fewer rows a tile of a balanced plan takes.
+TEST(MlaDecodePlan, BalancedTilesFollowTheWork)
+{
+    const auto rows_per_tile = [](int batch, int nhead, int total) {
+        auto a           = make_args(batch, nhead, 1, 0);
+        a.max_seqlen_k   = 0;
+        a.num_kv_indices = total / a.page_size;
+        return mla_decode_get_plan(a, kFullDevice).rows_per_tile;
+    };
+    EXPECT_EQ(rows_per_tile(8, 64, 256 * 256), 16);
+    EXPECT_EQ(rows_per_tile(32, 64, 256 * 1024), 32);
+    EXPECT_EQ(rows_per_tile(64, 64, 256 * 2048), 64);
+    EXPECT_EQ(rows_per_tile(128, 128, 256 * 4096), 128);
+    // never more than there are
+    EXPECT_EQ(rows_per_tile(128, 16, 256 * 65536), 16);
+}
+
 TEST(MlaDecodePlan, UnknownLengthIsTakenForUneven)
 {
     auto a         = make_args(2, 16, 1, 640);

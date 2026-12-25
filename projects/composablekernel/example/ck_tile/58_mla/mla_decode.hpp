@@ -130,15 +130,29 @@ inline mla_decode_plan mla_decode_get_plan(const mla_decode_args& a,
             plan.rows_per_tile = 128;
     }
 
-    // What a balanced plan has for the whole batch: a share per CU and tile of a sequence's rows.
-    const int64_t total_k = static_cast<int64_t>(a.num_kv_indices) * a.page_size;
+    // A balanced plan has a share per CU and tile of a sequence's rows. One workgroup combines all
+    // rows of a tile of a sequence that shares cut, which takes long for many rows: they have to be
+    // worth it by the KV that a CU goes through, counted in tokens for 64 rows.
+    const int64_t total_k          = static_cast<int64_t>(a.num_kv_indices) * a.page_size;
+    ck_tile::index_t balanced_rows = a.rows_per_tile;
+    if(balanced_rows <= 0)
+    {
+        const int64_t work             = total_k * rows / 64 / limits.num_cu;
+        constexpr int64_t kLeastWork[] = {
+            384, 1536, 5000}; // from which on 32, 64 and 128 are faster
+        balanced_rows = 16;
+        for(const int64_t least : kLeastWork)
+            if(work >= least && balanced_rows < rows)
+                balanced_rows *= 2;
+    }
     const int64_t num_shares =
-        std::clamp<int64_t>(limits.num_cu / ck_tile::integer_divide_ceil(rows, plan.rows_per_tile),
+        std::clamp<int64_t>(limits.num_cu / ck_tile::integer_divide_ceil(rows, balanced_rows),
                             1,
                             std::max<int64_t>(total_k / kMlaMinTokensPerSplit, 1));
     const auto balance = [&]() {
-        plan.num_splits = static_cast<ck_tile::index_t>(num_shares);
-        plan.balanced   = true;
+        plan.rows_per_tile = balanced_rows;
+        plan.num_splits    = static_cast<ck_tile::index_t>(num_shares);
+        plan.balanced      = true;
         return plan;
     };
     if(plan.balanced)

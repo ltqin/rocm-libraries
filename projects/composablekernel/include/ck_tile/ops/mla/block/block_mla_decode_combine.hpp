@@ -103,17 +103,54 @@ struct BlockMlaDecodeCombine
 
         // blocks of a row's dims, so that the two halves of a wave read different banks
         const index_t i_block = (i_wave & 1) + (lane / kChunkRows) * 2 + (i_wave >> 1) * 4;
+        const auto o_res      = make_wave_buffer_resource(out_o);
+        const auto lse_res    = make_wave_buffer_resource(out_lse);
+        // the lane's part of a combined chunk
+        struct
+        {
+            Bits o[kLoads];
+            float lse;
+        } done;
+        const auto store_chunk = [&](index_t i_chunk) {
+            const index_t row = first_row(i_chunk) + lane_row;
+            const index_t o_at =
+                (row * kHdimV + i_block * kLaneDims) * static_cast<index_t>(sizeof(ODataType));
+            const index_t out_lse_at = row * static_cast<index_t>(sizeof(LSEDataType));
+            thread_buffer<LSEDataType, 1> row_lse;
+            row_lse[number<0>{}] = done.lse;
+            const auto store     = [&]() {
+                static_for<0, kLoads, 1>{}([&](auto i) {
+                    amd_buffer_store_impl<ODataType, kLoadDims, kStoreScope>(
+                        bit_cast<Values>(done.o[i]), o_res, o_at, i * 16);
+                });
+                // both halves of the wave store the same LSE
+                if(out_lse != nullptr && i_wave == 0)
+                    amd_buffer_store_impl<LSEDataType, 1, kStoreScope>(
+                        row_lse, lse_res, out_lse_at, 0);
+            };
+            // see MlaDecodeKernelBase::StoreResult; a partial has room for the padding rows
+            if(kInPlace || first_row(i_chunk) + kChunkRows <= num_rows)
+                store();
+            else if(row < num_rows)
+                store();
+            wait_vmem_sources();
+        };
+
         for(index_t i_chunk = 0; i_chunk < num_chunks; ++i_chunk)
         {
             s_wait_tensorcnt<0>();
             block_sync_lds();
             if(i_chunk + 1 < num_chunks)
                 issue_chunk(i_chunk + 1);
+            // Behind the flush, which changes EXEC and so would wait for the address translation of
+            // the stores: they overlap with the next chunk.
+            if(i_chunk > 0)
+                store_chunk(i_chunk - 1);
 
             const index_t row        = first_row(i_chunk) + lane_row;
             const MlaLdsBytes lse_at = lds + (kLseOffset + row * sizeof(LSEDataType));
+            float lse_max            = -numeric<float>::infinity();
             wait_valu();
-            float lse_max = -numeric<float>::infinity();
             static_for<0, kRadix, 1>{}([&](auto s) {
                 lse_max = max(lse_max, LoadLse(lse_at, min(index_t{s}, count - 1)));
             });
@@ -123,21 +160,19 @@ struct BlockMlaDecodeCombine
 
             const MlaLdsBytes from = lds + ((i_chunk & 1) * kChunkBytes + lane_row * kRowPitch +
                                             i_block * kLaneDims * sizeof(ODataType));
-            float acc[kLoads][kLoadDims];
-            static_for<0, kLoads, 1>{}(
-                [&](auto i) { static_for<0, kLoadDims, 1>{}([&](auto d) { acc[i][d] = 0.f; }); });
+            float acc[kLaneDims];
+            static_for<0, kLaneDims, 1>{}([&](auto d) { acc[d] = 0.f; });
             // A loop, not unrolled: a workgroup runs this once or twice, and fetching the code is
             // what a longer one would wait for.
             struct
             {
-                ext_vector_t<int32_t, 4> v[kLoads];
+                Bits v[kLoads];
             } next;
             const auto load = [&](index_t i_part) {
                 const MlaLdsBytes at = from + i_part * kPartBytes;
                 wait_valu();
-                static_for<0, kLoads, 1>{}([&](auto i) {
-                    next.v[i] = mla_load_lds<ext_vector_t<int32_t, 4>>(at + i * 16);
-                });
+                static_for<0, kLoads, 1>{}(
+                    [&](auto i) { next.v[i] = mla_load_lds<Bits>(at + i * 16); });
             };
             load(0);
 #pragma clang loop unroll(disable)
@@ -146,53 +181,37 @@ struct BlockMlaDecodeCombine
                 const auto part = next;
                 load(min(s + 1, count - 1));
                 const float w = empty ? 0.f : exp2((LoadLse(lse_at, s) - lse_max) * log2e_v<float>);
-                static_for<0, kLoads, 1>{}([&](auto i) {
-                    const auto v = bit_cast<Values>(part.v[i]);
-                    static_for<0, kLoadDims, 1>{}(
-                        [&](auto d) { acc[i][d] += w * type_convert<float>(v[d]); });
+                // All to fp32 first, by hand: the compiler makes a chain of dependent instructions
+                // of every pair.
+                float x[kLaneDims];
+                static_for<0, kLaneDims / 2, 1>{}([&](auto i) {
+                    const int32_t pair = part.v[i / 4][index_t{i % 4}];
+                    x[2 * i]           = bit_cast<float>(pair << 16);
+                    x[2 * i + 1]       = bit_cast<float>(pair & static_cast<int32_t>(0xffff0000));
                 });
+                __builtin_amdgcn_sched_barrier(0);
+                static_for<0, kLaneDims, 1>{}([&](auto d) { acc[d] += w * x[d]; });
                 sum += w;
             }
             const float rcp = empty ? 0.f : 1.f / sum;
 
-            Values result[kLoads];
             static_for<0, kLoads, 1>{}([&](auto i) {
+                Values v;
                 static_for<0, kLoadDims, 1>{}(
-                    [&](auto d) { result[i][d] = type_convert<ODataType>(acc[i][d] * rcp); });
+                    [&](auto d) { v[d] = type_convert<ODataType>(acc[i * kLoadDims + d] * rcp); });
+                done.o[i] = bit_cast<Bits>(v);
             });
-            thread_buffer<LSEDataType, 1> result_lse;
-            result_lse[number<0>{}] = empty ? lse_max : log(sum) + lse_max;
-
-            // Not with a tensor store: nothing documented orders one ahead of the count that tells
-            // another workgroup of the result.
-            const auto o_res   = make_wave_buffer_resource(out_o);
-            const auto lse_res = make_wave_buffer_resource(out_lse);
-            const index_t o_at =
-                (row * kHdimV + i_block * kLaneDims) * static_cast<index_t>(sizeof(ODataType));
-            const index_t out_lse_at = row * static_cast<index_t>(sizeof(LSEDataType));
-            const auto store         = [&]() {
-                static_for<0, kLoads, 1>{}([&](auto i) {
-                    amd_buffer_store_impl<ODataType, kLoadDims, kStoreScope>(
-                        result[i], o_res, o_at, i * 16);
-                });
-                // both halves of the wave store the same LSE
-                if(out_lse != nullptr && i_wave == 0)
-                    amd_buffer_store_impl<LSEDataType, 1, kStoreScope>(
-                        result_lse, lse_res, out_lse_at, 0);
-            };
-            // see MlaDecodeKernelBase::StoreResult; a partial has room for the padding rows
-            if(kInPlace || first_row(i_chunk) + kChunkRows <= num_rows)
-                store();
-            else if(row < num_rows)
-                store();
-            wait_vmem_sources();
+            done.lse = empty ? lse_max : log(sum) + lse_max;
         }
+        store_chunk(num_chunks - 1);
         // a wave ahead of the others must not touch the LDS they read
         block_sync_lds();
     }
 
     private:
     using Values = thread_buffer<ODataType, kLoadDims>;
+    using Bits   = ext_vector_t<int32_t, 4>; // the same
+    static_assert(std::is_same_v<ODataType, bf16_t>);
 
     // at: a row's LSE in partial 0
     CK_TILE_DEVICE static float LoadLse(MlaLdsBytes at, index_t i_part)

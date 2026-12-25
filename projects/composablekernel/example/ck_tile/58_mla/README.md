@@ -37,6 +37,14 @@ layout: `qo_indptr`, `kv_indptr`, `kv_indices` and `kv_last_page_lens` describe 
 * `mla_decode_unsupported_reason` tells whether a call can run: up to 128 heads, and up to 64 query
   tokens per sequence. Pages can have any size; those of a multiple of 16 tokens are faster.
 
+## Compiler option
+
+The kernels are built with `-mllvm -amdgpu-expert-scheduling-mode`. Otherwise every LDS read waits for the
+WMMAs before it. In that mode the hardware does not check some register dependencies, and clang 23 leaves
+out some of the waits this needs, which gives wrong results now and then. The kernels issue those waits
+themselves (`wait_valu`, `wait_vmem_sources`), and the test `test_ck_tile_mla_expert_mode_waits` looks for
+gaps in the assembly: run it after every change to a kernel and with every new compiler.
+
 ## How a call is cut
 
 `mla_decode_get_plan` chooses, and `-tile` and `-num_splits` override it:
