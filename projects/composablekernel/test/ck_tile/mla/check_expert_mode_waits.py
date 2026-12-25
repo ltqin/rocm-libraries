@@ -14,8 +14,8 @@ looks for them in the assembly, along all paths of every kernel:
   VMEM reads a register, VALU or VMEM writes it         needs vm_vsrc
 
 usage: check_expert_mode_waits.py [--min-kernels N] kernel.s | directory
-A directory is searched for the gfx125x assembly that -save-temps leaves.
-The exit status is 1 if there are hazards, or fewer than N kernels in the mode.
+A directory is searched for the gfx125x assembly that -save-temps leaves, one file per target.
+The exit status is 1 if there are hazards, or a file has fewer than N MLA kernels in the mode.
 """
 
 import argparse
@@ -91,8 +91,8 @@ def decode(text):
 
 
 class State:
-    """Per register the instructions since it was last written or read by a VALU instruction, and
-    read by a VMEM one."""
+    """Per register how many instructions came since a VALU instruction last wrote or read it, and
+    since a VMEM one read it: those of the same counter, and all. The line comes last."""
 
     def __init__(self, valu_writes=(), valu_reads=(), vmem_reads=()):
         self.valu_writes = dict(valu_writes)
@@ -103,13 +103,15 @@ class State:
         return State(self.valu_writes, self.valu_reads, self.vmem_reads)
 
     def merge(self, other):
-        """Keeps the nearest instruction of either path; true if that changed anything."""
+        """Keeps the least of every distance over both paths; true if that changed anything."""
         changed = False
         for name in ("valu_writes", "valu_reads", "vmem_reads"):
             mine = getattr(self, name)
             for key, value in getattr(other, name).items():
-                if key not in mine or value[0] < mine[key][0]:
-                    mine[key] = value
+                old = mine.get(key, value)
+                least = tuple(map(min, old[:-1], value[:-1]))
+                if key not in mine or least != old[:-1]:
+                    mine[key] = least + (value if value[:-1] < old[:-1] else old)[-1:]
                     changed = True
         return changed
 
@@ -122,14 +124,17 @@ class State:
         if m:
             drop(self.vmem_reads, lambda key, value: value[1] >= int(m.group(1)))
         # a finished instruction has read its registers
-        m = re.match(r"s_wait_(\w+)cnt(_dscnt)?\s+(\w+)", text)
-        if m and m.group(1) in ("load", "store", "ds"):
+        m = re.match(r"s_wait_(load|store|ds)cnt(_dscnt)?\s+(\w+)", text)
+        if m:
             count = int(m.group(3), 0)
             limits = {m.group(1): count >> 8 if m.group(2) else count}
             if m.group(2):
                 limits["ds"] = count & 0x3F
             for kind, limit in limits.items():
-                drop(self.vmem_reads, lambda key, value: key[1] == kind and value[0] >= limit)
+                drop(
+                    self.vmem_reads,
+                    lambda key, value: key[1] == kind and value[0] >= limit,
+                )
 
     def step(self, line, text, report):
         if text.startswith("s_wait"):
@@ -139,8 +144,13 @@ class State:
         if kind is None:
             return
         if kind == "valu":
-            self.check(self.vmem_reads, {(r, k) for r in writes for k in ("ds", "load", "store")},
-                       "vm_vsrc", line, report)
+            self.check(
+                self.vmem_reads,
+                {(r, k) for r in writes for k in ("ds", "load", "store")},
+                "vm_vsrc",
+                line,
+                report,
+            )
             for table in (self.valu_writes, self.valu_reads):
                 for key, value in table.items():
                     table[key] = (min(value[0] + 1, FAR), value[1])
@@ -152,11 +162,19 @@ class State:
         else:
             self.check(self.valu_writes, writes | reads, "va_vdst", line, report)
             self.check(self.valu_reads, writes, "va_vdst", line, report)
-            self.check(self.vmem_reads, {(r, k) for r in writes for k in ("ds", "load", "store")},
-                       "vm_vsrc", line, report)
+            self.check(
+                self.vmem_reads,
+                {(r, k) for r in writes for k in ("ds", "load", "store")},
+                "vm_vsrc",
+                line,
+                report,
+            )
             for key, value in self.vmem_reads.items():
                 self.vmem_reads[key] = (
-                    min(value[0] + (key[1] == kind), FAR), min(value[1] + 1, FAR), value[2])
+                    min(value[0] + (key[1] == kind), FAR),
+                    min(value[1] + 1, FAR),
+                    value[2],
+                )
             for r in writes:
                 self.valu_writes.pop(r, None)
                 self.valu_reads.pop(r, None)
@@ -192,7 +210,9 @@ def find_hazards(body):
         if text and text[0] not in ".;#" and not text.endswith(":"):
             code.append((line, " ".join(text.split())))
     starts = {0} | set(labels.values())
-    starts |= {i + 1 for i, (_, t) in enumerate(code) if re.match(r"s_c?branch|s_endpgm", t)}
+    starts |= {
+        i + 1 for i, (_, t) in enumerate(code) if re.match(r"s_c?branch|s_endpgm", t)
+    }
     starts = sorted(s for s in starts if s < len(code))
     ends = dict(zip(starts, starts[1:] + [len(code)]))
 
@@ -227,19 +247,8 @@ def find_hazards(body):
     return hazards
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__.partition("\n")[0])
-    parser.add_argument("--min-kernels", type=int, default=1)
-    parser.add_argument("assembly")
-    args = parser.parse_args()
-
-    path = pathlib.Path(args.assembly)
-    if path.is_dir():
-        found = sorted(path.rglob("*gfx125*.s"))
-        if len(found) != 1:
-            print(f"{len(found)} gfx125x assembly files in {path}, not one")
-            return 1
-        path = found[0]
+def check_file(path, min_kernels):
+    """Prints the hazards of the MLA kernels in the file; true if there are none."""
     lines = path.read_text(encoding="utf-8").split("\n")
     functions, body = [], None
     for number, line in enumerate(lines, 1):
@@ -256,7 +265,11 @@ def main():
     for name, body in functions:
         text = "\n".join(line for _, line in body)
         # the kernels switch the mode on themselves
-        if "s_endpgm" not in text or "SCHED_MODE" not in text:
+        if (
+            "MlaDecode" not in name
+            or "s_endpgm" not in text
+            or "SCHED_MODE" not in text
+        ):
             continue
         checked += 1
         for first, second, field in sorted(find_hazards(body), key=lambda h: h[1])[:10]:
@@ -264,8 +277,24 @@ def main():
             print(f"{name[:80]}: no {field} wait between")
             print(f"  {first}: {lines[first - 1].strip()}")
             print(f"  {second}: {lines[second - 1].strip()}")
-    print(f"{checked} kernels in the expert scheduling mode, {failed} hazards")
-    return 1 if failed or checked < args.min_kernels else 0
+    print(
+        f"{path.name}: {checked} kernels in the expert scheduling mode, {failed} hazards"
+    )
+    return failed == 0 and checked >= min_kernels
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.partition("\n")[0])
+    parser.add_argument("--min-kernels", type=int, default=1)
+    parser.add_argument("assembly")
+    args = parser.parse_args()
+
+    path = pathlib.Path(args.assembly)
+    files = sorted(path.rglob("*gfx125*.s")) if path.is_dir() else [path]
+    if not files:
+        print(f"no gfx125x assembly in {path}")
+        return 1
+    return 0 if all([check_file(f, args.min_kernels) for f in files]) else 1
 
 
 if __name__ == "__main__":

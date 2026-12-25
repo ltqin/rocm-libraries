@@ -1,7 +1,8 @@
 # Copyright (c) Advanced Micro Devices, Inc., or its affiliates.
 # SPDX-License-Identifier: MIT
 
-if(GPU_TARGETS MATCHES "gfx125")
+# the kernels are those of the example
+if(TARGET tile_mla_decode_instances)
   add_gtest_executable(test_ck_tile_mla_decode_host test_mla_decode_host.cpp)
   target_link_libraries(test_ck_tile_mla_decode_host PRIVATE tile_mla_decode_instances)
   ck_tile_restrict_archs(test_ck_tile_mla_decode_host "^gfx125")
@@ -25,10 +26,18 @@ if(GPU_TARGETS MATCHES "gfx125")
   # preprocessed on its own, the source shows casts that macros of the HIP headers make
   target_compile_options(tile_mla_decode_assembly PRIVATE -Wno-old-style-cast)
 
+  foreach(all_tests tests check smoke)
+    add_dependencies(${all_tests} tile_mla_decode_assembly)
+  endforeach()
+
   find_package(Python3 COMPONENTS Interpreter REQUIRED)
   add_test(NAME test_ck_tile_mla_expert_mode_waits
            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_LIST_DIR}/check_expert_mode_waits.py
                    --min-kernels 16 ${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/tile_mla_decode_assembly.dir)
+  add_test(NAME test_ck_tile_mla_expert_mode_waits_checker
+           COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_LIST_DIR}/test_check_expert_mode_waits.py)
+  set_tests_properties(test_ck_tile_mla_expert_mode_waits test_ck_tile_mla_expert_mode_waits_checker
+    PROPERTIES LABELS "SMOKE_TEST")
 
   add_custom_target(ck_tile_mla_tests DEPENDS
     test_ck_tile_mla_decode_host
