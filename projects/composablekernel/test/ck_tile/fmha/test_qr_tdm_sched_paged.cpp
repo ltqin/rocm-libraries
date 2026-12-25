@@ -25,6 +25,9 @@
 #ifndef CK_TILE_FMHA_QR_TDM_SCHED_PAGED_TEST_TILE_M
 #define CK_TILE_FMHA_QR_TDM_SCHED_PAGED_TEST_TILE_M 128
 #endif
+#ifndef CK_TILE_FMHA_QR_TDM_SCHED_PAGED_TEST_TILE_N
+#define CK_TILE_FMHA_QR_TDM_SCHED_PAGED_TEST_TILE_N 128
+#endif
 
 namespace {
 
@@ -43,7 +46,10 @@ using Data = ck_tile::bf16_t;
 constexpr int kHeadDim  = CK_TILE_FMHA_QR_TDM_SCHED_PAGED_TEST_HEAD_DIM;
 constexpr int kHeadDimV = kHeadDim;
 constexpr int kTileM    = CK_TILE_FMHA_QR_TDM_SCHED_PAGED_TEST_TILE_M;
-constexpr int kTileN    = 128;
+constexpr int kTileN    = CK_TILE_FMHA_QR_TDM_SCHED_PAGED_TEST_TILE_N;
+// A page holds whole kTileN key tiles.
+constexpr int kPageSizes[]     = {kTileN, 2 * kTileN};
+constexpr int kPageSizesWide[] = {kTileN, 2 * kTileN, 4 * kTileN};
 
 // Plain (batch, head, seq, dim) contiguous layout: heads do not interleave
 // within a row. Used for both the dense tensors and the logical (pre-paging)
@@ -934,7 +940,7 @@ TEST(QrTdmSchedPaged, MatchesDenseForIdenticalLogicalContent)
     constexpr int seqlen_k = 1024;
     constexpr int hdim     = kHeadDim;
 
-    for(const int page_block_size : {128, 256, 512})
+    for(const int page_block_size : kPageSizesWide)
     {
         const auto dense = run_dense_tdm_sched(batch, nhead, seqlen_q, seqlen_k, hdim);
         const auto paged = run_paged_tdm_sched(
@@ -949,7 +955,7 @@ TEST(QrTdmSchedPaged, CausalMaskMatchesDense)
     // seqlen_q == seqlen_k: see MaskKind.
     constexpr int batch = 2, nhead = 4, seqlen_q = 1024, seqlen_k = 1024, hdim = kHeadDim;
 
-    for(int page_block_size : {128, 256})
+    for(int page_block_size : kPageSizes)
     {
         auto dense = run_dense_tdm_sched(batch, nhead, seqlen_q, seqlen_k, hdim, MaskKind::Causal);
         auto paged = run_paged_tdm_sched(batch,
@@ -974,7 +980,7 @@ TEST(QrTdmSchedPaged, SlidingWindowMaskMatchesDense)
     // mid-page and the first tracker seek is not page-aligned.
     for(int window : {128, 384})
     {
-        for(int page_block_size : {128, 256})
+        for(int page_block_size : kPageSizes)
         {
             auto dense = run_dense_tdm_sched(
                 batch, nhead, seqlen_q, seqlen_k, hdim, MaskKind::SlidingWindow, window);
@@ -1002,7 +1008,7 @@ TEST(QrTdmSchedPaged, PartialLastPageMatchesDense)
 {
     constexpr int batch = 2, nhead = 2, hdim = kHeadDim;
     for(int seqlen : {1000, 37, 129})
-        for(int page_block_size : {128, 256})
+        for(int page_block_size : kPageSizes)
         {
             const std::string what =
                 "seqlen=" + std::to_string(seqlen) + " page=" + std::to_string(page_block_size);
@@ -1023,7 +1029,7 @@ TEST(QrTdmSchedPaged, GroupModeMatchesDense)
 {
     const std::vector<int> seqlens_q = {64, 300, 128, 1, 512};
     const std::vector<int> seqlens_k = {256, 1000, 130, 37, 768};
-    for(int page_block_size : {128, 256})
+    for(int page_block_size : kPageSizes)
         ExpectSameOutput(LaunchGroup<false>(seqlens_q, seqlens_k, kHeadDim, 0, false),
                          LaunchGroup<true>(seqlens_q, seqlens_k, kHeadDim, page_block_size, true),
                          "page=" + std::to_string(page_block_size));
@@ -1035,7 +1041,7 @@ TEST(QrTdmSchedPaged, KeyLengthPointerMatchesDense)
 {
     constexpr int batch = 3, nhead = 2, hdim = kHeadDim;
     for(int seqlen : {1024, 1000})
-        for(int page_block_size : {128, 256})
+        for(int page_block_size : kPageSizes)
         {
             const std::string what =
                 "seqlen=" + std::to_string(seqlen) + " page=" + std::to_string(page_block_size);
@@ -1075,7 +1081,7 @@ TEST(QrTdmSchedPaged, GroupedQueryHeadsMatchDense)
 {
     constexpr int batch = 2, nhead = 8, nhead_k = 2, seqlen = 1000, hdim = kHeadDim;
     const BatchOptions option{.nhead_k = nhead_k};
-    for(int page_block_size : {128, 256})
+    for(int page_block_size : kPageSizes)
     {
         const std::string what = "page=" + std::to_string(page_block_size);
         ExpectSameOutput(
@@ -1132,7 +1138,7 @@ TEST(QrTdmSchedPaged, SinkLogitsMatchDense)
         };
         const auto expected = dense(option);
         ASSERT_NE(expected.out, dense(no_sink).out) << "the sink logits have no effect";
-        for(int page_block_size : {128, 256})
+        for(int page_block_size : kPageSizes)
             ExpectSameOutput(expected,
                              LaunchBatch<true, true>(batch,
                                                      nhead,
@@ -1153,7 +1159,7 @@ TEST(QrTdmSchedPaged, SinkLogitsMatchDense)
 TEST(QrTdmSchedPaged, GroupModeSlidingWindowMatchesDense)
 {
     const std::vector<int> seqlens = {300, 1000, 130, 512};
-    for(int page_block_size : {128, 256})
+    for(int page_block_size : kPageSizes)
         ExpectSameOutput(
             LaunchGroup<false, true>(
                 seqlens, seqlens, kHeadDim, 0, false, MaskKind::SlidingWindow, 100),
@@ -1166,7 +1172,7 @@ TEST(QrTdmSchedPaged, GroupModeKeyLengthPointerMatchesDense)
 {
     const std::vector<int> seqlens_q = {64, 300, 128, 200};
     const std::vector<int> seqlens_k = {256, 1000, 130, 512};
-    for(int page_block_size : {128, 256})
+    for(int page_block_size : kPageSizes)
     {
         const std::string what = "page=" + std::to_string(page_block_size);
         ExpectSameOutput(LaunchGroup<false>(seqlens_q, seqlens_k, kHeadDim, 0, false),
@@ -1198,7 +1204,7 @@ TEST(QrTdmSchedPaged, GroupModeKeyLengthPointerMatchesDense)
 // LDS-to-global O store, which is taken for this aligned layout.
 TEST(QrTdmSchedPaged, OutputStoreStaysInsideLogicalRows)
 {
-    constexpr int batch = 2, nhead = 3, seqlen_k = 512, hdim = kHeadDim, page_block_size = 128;
+    constexpr int batch = 2, nhead = 3, seqlen_k = 512, hdim = kHeadDim, page_block_size = kTileN;
 
     for(const int seqlen_q : {100, 200, 256})
     {
@@ -1236,7 +1242,7 @@ TEST(QrTdmSchedPaged, OutputStoreStaysInsideLogicalRows)
 TEST(QrTdmSchedPaged, UnalignedOutputStrideMatchesAlignedLayout)
 {
     constexpr int batch = 2, nhead = 2, seqlen_q = 200, seqlen_k = 512, hdim = kHeadDim;
-    constexpr int page_block_size = 128;
+    constexpr int page_block_size = kTileN;
 
     const auto aligned   = LaunchBatch<true, false>(batch,
                                                   nhead,
@@ -1327,7 +1333,7 @@ TEST(QrTdmSchedPaged, DenseMatchesCpuReference)
 TEST(QrTdmSchedPaged, CausalMaskWithoutKeyPaddingMatchesCpuReference)
 {
     constexpr int batch = 1, nhead = 1, seqlen_q = 512, seqlen_k = 512, hdim = kHeadDim;
-    constexpr int page_block_size = 128;
+    constexpr int page_block_size = kTileN;
 
     const auto dense = LaunchBatch<false, true, false>(
         batch, nhead, seqlen_q, seqlen_k, hdim, 0, false, MaskKind::Causal, 0);

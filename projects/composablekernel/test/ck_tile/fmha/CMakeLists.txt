@@ -482,10 +482,14 @@ if(SUPPORTED_GPU_TARGETS MATCHES "gfx125")
 
     # Built like the generated qr_pagedkv_tdm_sched blobs (expert scheduling mode, denormal
     # flush), which the default gfx125x build does not compile.
-    foreach(geometry IN ITEMS d64_m64 d64_m128 d128_m128)
-        string(REGEX MATCH "^d([0-9]+)_m([0-9]+)$" _ ${geometry})
+    foreach(geometry IN ITEMS d64_m64 d64_m64_n256 d64_m128 d128_m128)
+        string(REGEX MATCH "^d([0-9]+)_m([0-9]+)(_n([0-9]+))?$" _ ${geometry})
         set(head_dim ${CMAKE_MATCH_1})
         set(tile_m ${CMAKE_MATCH_2})
+        set(tile_n 128)
+        if(CMAKE_MATCH_4)
+            set(tile_n ${CMAKE_MATCH_4})
+        endif()
         foreach(dtype IN ITEMS bf16 fp16)
             set(target test_ck_tile_fmha_qr_tdm_sched_paged_${geometry}_${dtype})
             add_qr_tdm_sched_gtest(${target} test_qr_tdm_sched_paged.cpp)
@@ -494,7 +498,8 @@ if(SUPPORTED_GPU_TARGETS MATCHES "gfx125")
                 add_dependencies(${TEST_NAME} ${target})
                 target_compile_definitions(${target} PRIVATE
                     CK_TILE_FMHA_QR_TDM_SCHED_PAGED_TEST_HEAD_DIM=${head_dim}
-                    CK_TILE_FMHA_QR_TDM_SCHED_PAGED_TEST_TILE_M=${tile_m})
+                    CK_TILE_FMHA_QR_TDM_SCHED_PAGED_TEST_TILE_M=${tile_m}
+                    CK_TILE_FMHA_QR_TDM_SCHED_PAGED_TEST_TILE_N=${tile_n})
                 target_compile_options(${target} PRIVATE -Wno-float-equal
                     "SHELL:-mllvm -amdgpu-expert-scheduling-mode"
                     "SHELL:-mllvm -structurizecfg-skip-uniform-regions"
@@ -525,7 +530,8 @@ if(SUPPORTED_GPU_TARGETS MATCHES "gfx125")
     add_dependencies(${TEST_NAME} test_ck_tile_fmha_fwd_dynq_quant)
 
     # Geometries are d<head dim>[_m<tile M>]_n<tile N>; tile M defaults to 128.
-    foreach(geometry IN ITEMS d64_n128 d128_n128 d128_m64_n128 d128_m64_n256
+    foreach(geometry IN ITEMS d64_n64 d64_n128 d64_m64_n128 d64_m64_n256
+            d128_n128 d128_m64_n128 d128_m64_n256
             d192_n64 d192_n96 d192_n128 d192_m64_n64 d192_m64_n128 d256_m64_n64)
         string(REGEX MATCH "^d([0-9]+)(_m([0-9]+))?_n([0-9]+)$" _ ${geometry})
         set(head_dim ${CMAKE_MATCH_1})

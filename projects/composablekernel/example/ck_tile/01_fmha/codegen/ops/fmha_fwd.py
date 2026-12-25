@@ -2308,8 +2308,8 @@ def _gfx125_sched_m64_batch_constraints():
     wide_causal = (
         f"({causal} && (a.window_size_left < 0 || a.window_size_left >= 2047))"
     )
-    # Launches with these pointers were not measured and keep M128.
-    no_ptrs = "a.seqlen_q_ptr == nullptr && a.seqlen_k_ptr == nullptr"
+    # Launches with per-sequence lengths were not measured and keep M128.
+    no_ptrs = "a.cu_seqlen_q_ptr == nullptr && a.cu_seqlen_k_ptr == nullptr"
     m64_fits = f"({no_ptrs} && get_num_blocks(64) <= num_cus)"
     m128_fits = f"({no_ptrs} && get_num_blocks(128) <= num_cus)"
     known_k = "a.cu_seqlen_k_ptr == nullptr"

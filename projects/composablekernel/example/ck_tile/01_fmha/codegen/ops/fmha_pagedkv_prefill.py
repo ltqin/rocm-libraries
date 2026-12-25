@@ -724,8 +724,8 @@ class KernelComponentFactoryGfx125(KernelComponentFactoryBase):
         "(t.mask_type == mask_enum::no_mask || a.window_size_left < 0"
         " || a.window_size_left >= 2047)"
         " && (t.mask_type != mask_enum::mask_top_left || a.max_seqlen_q >= 1024)"
-        " && a.seqlen_k / (t.is_group_mode ? a.batch : 1)"
-        " >= (get_num_blocks(64) <= num_cus ? 1024 : 2048)"
+        " && a.seqlen_k >= static_cast<long long>(get_num_blocks(64) <= num_cus ? 1024 : 2048)"
+        " * (t.is_group_mode ? a.batch : 1)"
     )
 
     # Tiles qr_pagedkv_tdm_sched is instantiated for, keyed by (hdim, hdim_v). Dispatch takes
